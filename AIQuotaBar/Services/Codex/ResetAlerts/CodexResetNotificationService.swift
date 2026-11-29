@@ -40,7 +40,7 @@ final class CodexResetNotificationService: CodexResetNotifying {
         content.title = chinese ? "Codex 重置消息 · \(alerts.count) 条未读" : "Codex reset updates · \(alerts.count) unread"
         content.subtitle = latest.title(language)
         content.body = "\(latest.sourceTitle(language)): \(latest.text.prefix(350))\n"
-            + (chinese ? "请在菜单中查看并确认已读；未确认将继续提醒。" : "Review and mark read in the menu. Reminders continue until acknowledged.")
+            + (chinese ? "请在菜单中查看并确认已读。消息发布满 24 小时后自动停止提醒。" : "Review and mark read in the menu. Reminders stop when the update is 24 hours old.")
         content.sound = .default
         content.categoryIdentifier = Self.category
         content.interruptionLevel = .timeSensitive

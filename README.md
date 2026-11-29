@@ -31,6 +31,8 @@ Right-click the menu bar icon and choose **Open Settings** at the top. If bright
 
 If the switch is already on after an upgrade and the notice persists, select the old AI Quota Bar entry, click the minus button, then drag the current app back in. The guide stays beside System Settings. Both the guide and the menu notice disappear when the app detects the grant. [Release notes](./docs/releases/v1.39.8.en.md)
 
+In the v1.39.8 download, old unread Codex reset announcements can keep the menu bar flashing after they leave the inbox. The macOS source fix limits flashing and repeated notifications to the same 24-hour window as the inbox. [Unreleased fix](./docs/releases/unreleased-reset-alert-expiry.en.md)
+
 ## v1.39.7 · Magic Keyboard brightness after reconnect
 
 With pointer brightness keys enabled and Accessibility granted, place the pointer on a supported external display and press F1 or F2. AI Quota Bar restores the brightness mappings for the two verified Bluetooth Magic Keyboard models (product IDs 0x029A and 0x0267) when they reconnect. Enable Launch at login to restore this behavior after restarting your Mac. Custom key assignments take priority.
@@ -95,7 +97,7 @@ Optional **Settings → General → Account display → Mask accounts in menus**
 
 [Release notes](./docs/releases/v1.39.1.en.md) · [Reset inbox guide](./docs/codex-reset-alerts.md)
 
-Public reset announcements come from codex-reset.com and codex-resets.com. System notifications repeat every five minutes until explicitly acknowledged. Opening a source or dismissing a notification does not mark it read. The panel shows the last 24 hours (older entries stay archived locally for 30 days for deduplication); the latest explicit reset signal remains after acknowledgement, and individual updates can be dismissed. These third-party announcements do not prove that your account’s quota has reset.
+Public reset announcements come from codex-reset.com and codex-resets.com. Recent unread updates repeat every five minutes until acknowledged. Opening a source or closing a notification does not mark it read. The panel shows the last 24 hours, including the latest explicit reset signal after acknowledgement. Individual updates can be dismissed. Older entries stay archived locally for deduplication. The unreleased macOS fix also stops reminders when updates leave the 24-hour window. These third-party announcements do not prove that your account’s quota has reset.
 
 ## Windows v1.38.6-beta.1 · Native tray app
 
@@ -124,7 +126,7 @@ This beta includes Codex OAuth quota with CLI fallback, Kimi/GLM/MiniMax quota, 
 | Provider account management and source selection | Full Mac UI | Not at full parity |
 | Team creation/join and member views | Available in app | Client interfaces exist; desktop onboarding remains incomplete |
 | Per-display Dim / brightness keys / credential mirror | Available | Not ported |
-| Public reset inbox and Dim status badge | Available | Not ported |
+| Public reset inbox and Dim status badge | Available. The fix for expired reset reminders is unreleased | Not ported |
 | Menu account masking | Available; opt-in, menus only | Not implemented |
 | Updates | Mac installer | Check/reminder and release-page link; replace ZIP manually |
 

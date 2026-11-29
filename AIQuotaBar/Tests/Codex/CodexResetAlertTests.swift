@@ -11,11 +11,13 @@ final class CodexResetAlertTests: XCTestCase {
     }
 
     private func makeStore(notifications: ResetNotificationSpy? = nil,
-                           session: URLSession = .shared) throws -> (CodexResetAlertStore, UserDefaults) {
+                           session: URLSession = .shared,
+                           at date: Date? = nil) throws -> (CodexResetAlertStore, UserDefaults) {
         let suite = "CodexResetAlertsTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
-        return (CodexResetAlertStore(defaults: defaults, session: session, notifications: notifications ?? ResetNotificationSpy()), defaults)
+        return (CodexResetAlertStore(defaults: defaults, session: session,
+            notifications: notifications ?? ResetNotificationSpy(), now: date ?? now), defaults)
     }
 
     private func alert(_ id: String = "post", source: CodexResetAlert.Source = .reset,
@@ -37,7 +39,7 @@ final class CodexResetAlertTests: XCTestCase {
         XCTAssertEqual(spy.deliveries.count, 1)
         store.ingest([alert("another")], feed: .timeline, now: now)
         XCTAssertTrue(store.unread.contains { $0.id == preview.id })
-        let restored = CodexResetAlertStore(defaults: defaults, notifications: ResetNotificationSpy())
+        let restored = CodexResetAlertStore(defaults: defaults, notifications: ResetNotificationSpy(), now: now)
         XCTAssertEqual(restored.unread.count, 2)
         XCTAssertFalse(restored.entries.contains { $0.alert.isLocalTest })
         store.acknowledge(ids: [preview.id])
@@ -129,10 +131,11 @@ final class CodexResetAlertTests: XCTestCase {
         let (store, defaults) = try makeStore()
         let first = alert()
         store.ingest([first], feed: .timeline, now: now)
-        let restoredUnread = CodexResetAlertStore(defaults: defaults, notifications: ResetNotificationSpy())
+        let restoredUnread = CodexResetAlertStore(defaults: defaults, notifications: ResetNotificationSpy(), now: now)
         XCTAssertEqual(restoredUnread.unread.map(\.id), [first.id])
+        XCTAssertEqual(restoredUnread.displayUnread.map(\.id), [first.id])
         store.acknowledge(ids: [first.id])
-        let restoredRead = CodexResetAlertStore(defaults: defaults, notifications: ResetNotificationSpy())
+        let restoredRead = CodexResetAlertStore(defaults: defaults, notifications: ResetNotificationSpy(), now: now)
         restoredRead.ingest([first], feed: .timeline, now: now)
         XCTAssertTrue(restoredRead.unread.isEmpty)
     }
@@ -182,13 +185,14 @@ final class CodexResetAlertTests: XCTestCase {
         XCTAssertEqual(store.unread.map(\.id), [confirmed.id])
     }
 
-    func testDelayedPublicationAfterBaselineIsUnreadAndFeedRemovalDoesNotClearIt() throws {
+    func testDelayedPublicationAfterBaselineRemainsArchivedWithoutAttention() throws {
         let (store, _) = try makeStore()
         store.ingest([], feed: .timeline, now: now)
         let delayed = alert(age: 172800)
         store.ingest([delayed], feed: .timeline, now: now)
         store.ingest([], feed: .timeline, now: now)
         XCTAssertEqual(store.unread.map(\.id), [delayed.id])
+        XCTAssertTrue(store.displayUnread.isEmpty)
     }
 
     func testOnlyLast24HoursDisplayAndDismissalPreventsReturn() throws {
@@ -197,12 +201,57 @@ final class CodexResetAlertTests: XCTestCase {
         let expired = alert("expired", age: CodexResetAlertStore.displayInterval + 1)
         store.ingest([], feed: .timeline, now: now)
         store.ingest([current, expired], feed: .timeline, now: now)
-        XCTAssertEqual(store.displayEntries(now: now).map(\.id), [current.id])
+        XCTAssertEqual(store.displayEntries.map(\.id), [current.id])
 
         store.dismiss(ids: [current.id])
-        XCTAssertTrue(store.displayEntries(now: now).isEmpty)
+        XCTAssertTrue(store.displayEntries.isEmpty)
         store.ingest([current], feed: .timeline, now: now)
-        XCTAssertTrue(store.displayEntries(now: now).isEmpty)
+        XCTAssertTrue(store.displayEntries.isEmpty)
+    }
+
+    func testRestoringAnExpiredUnreadArchiveClearsOldNotificationAndPreservesDeduplication() throws {
+        let (store, defaults) = try makeStore()
+        let expired = alert(kind: .confirmed)
+        store.ingest([expired], feed: .timeline, now: now)
+        let later = now.addingTimeInterval(CodexResetAlertStore.displayInterval + 1)
+        let spy = ResetNotificationSpy()
+        let restored = CodexResetAlertStore(defaults: defaults, notifications: spy, now: later)
+
+        XCTAssertEqual(spy.clears, 1)
+        XCTAssertTrue(restored.displayUnread.isEmpty)
+        XCTAssertNil(restored.displayPinnedSignal)
+        XCTAssertEqual(restored.entries.map(\.id), [expired.id])
+
+        restored.dismiss(ids: [expired.id])
+        restored.ingest([expired], feed: .timeline, now: later)
+        XCTAssertTrue(restored.entries.isEmpty)
+    }
+
+    func testRemindersUseOnlyVisibleUnreadAndClearWhenTheLastOneExpiresOffline() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ResetFeedProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        ResetFeedProtocol.set(status: Data())
+        let spy = ResetNotificationSpy()
+        let (store, _) = try makeStore(notifications: spy, session: session)
+        let interval = CodexResetAlertStore.displayInterval
+        let expired = alert("expired", age: interval + 1)
+        let current = alert("current", kind: .confirmed, age: interval)
+        store.ingest([], feed: .timeline, now: now)
+        store.ingest([expired, current], feed: .timeline, now: now)
+
+        await store.refresh(now: now)
+        XCTAssertEqual(spy.deliveries.map { $0.map(\.id) }, [[current.id]])
+        XCTAssertEqual(store.displayPinnedSignal?.id, current.id)
+
+        await store.refresh(now: now.addingTimeInterval(CodexResetAlertStore.reminderInterval))
+        XCTAssertTrue(store.displayEntries.isEmpty)
+        XCTAssertTrue(store.displayUnread.isEmpty)
+        XCTAssertNil(store.displayPinnedSignal)
+        XCTAssertEqual(spy.deliveries.count, 1)
+        XCTAssertEqual(spy.clears, 1)
+        XCTAssertEqual(store.entries.count, 2)
     }
 
     func testOneFailedFeedDoesNotBlockOtherSiteAndRemindersRepeatUntilAcknowledged() async throws {
@@ -250,7 +299,7 @@ final class CodexResetAlertTests: XCTestCase {
     }
 
     func testRenderUnreadInboxInBothLanguages() throws {
-        let (store, _) = try makeStore()
+        let (store, _) = try makeStore(at: .now)
         let status = try CodexResetFeed.status.decode(fixture("resets-status"), now: now)
         store.ingest(status, feed: .status, now: now)
         store.ingest([alert("clue", text: "Day 23/ Much requested iCloud Mail & Calendar plugins. Just kidding, today is a reset.")], feed: .timeline, now: now)

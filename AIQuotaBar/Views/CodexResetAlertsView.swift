@@ -19,23 +19,21 @@ struct CodexResetAlertsView: View {
     }
 
     private var chinese: Bool { language == .simplifiedChinese }
-    private var displayUnread: [CodexResetAlertStore.Entry] {
-        store.displayUnread()
-    }
     private var visibleEntries: [CodexResetAlertStore.Entry] {
-        if showsHistory { return store.displayEntries() }
-        let unread = displayUnread
+        if showsHistory { return store.displayEntries }
+        let unread = store.displayUnread
         if !unread.isEmpty { return unread }
-        return store.displayPinnedSignal().map { [$0] } ?? []
+        return store.displayPinnedSignal.map { [$0] } ?? []
     }
 
     var body: some View {
+        let displayUnread = store.displayUnread
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Label(chinese ? "Codex 重置" : "Codex resets",
-                      systemImage: store.unread.isEmpty ? "bell" : "bell.badge.fill")
+                      systemImage: displayUnread.isEmpty ? "bell" : "bell.badge.fill")
                     .font(.system(size: 11, weight: .semibold))
-                    .help(chinese ? "未读时菜单栏闪烁，每 5 分钟通知，直到确认已读。" : "The menu-bar icon flashes and notifications repeat every 5 minutes until marked read.")
+                    .help(chinese ? "最近 24 小时内的未读消息会让菜单栏闪烁，每 5 分钟通知，直至确认已读或消息过期。" : "Unread updates from the last 24 hours flash the menu-bar icon and notify every 5 minutes until read or expired.")
                 Spacer(minLength: 4)
                 if !displayUnread.isEmpty {
                     Text("\(displayUnread.count)").font(.system(size: 10, weight: .semibold))
@@ -73,7 +71,7 @@ struct CodexResetAlertsView: View {
             if !store.failures.isEmpty {
                 Text(chinese ? "部分来源检查失败，稍后重试" : "Some feeds failed; retrying shortly")
                     .font(.system(size: 9)).foregroundStyle(.secondary)
-                    .help(chinese ? "5 分钟后重试，已保存的未读消息继续提醒。" : "Retrying in 5 minutes. Saved unread updates still trigger reminders.")
+                    .help(chinese ? "5 分钟后重试，最近 24 小时内的未读消息仍会提醒。" : "Retrying in 5 minutes. Unread updates from the last 24 hours still trigger reminders.")
             }
         }
         .padding(8)

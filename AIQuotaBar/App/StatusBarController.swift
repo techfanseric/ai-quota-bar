@@ -289,7 +289,7 @@ final class StatusBarController {
         }
 
         observeProperties(CodexResetAlertStore.shared) { store in
-            _ = store.entries
+            _ = store.displayEntries
         } onChange: { [weak self] in
             self?.updateStatusItem()
             self?.updateMenuLayout()
@@ -797,8 +797,9 @@ final class StatusBarController {
 
     private func updateStatusItem() {
         statusView.isDimmingActive = stepAwayDimController.isActive
-        if !CodexResetAlertStore.shared.unread.isEmpty {
-            presentResetAlert()
+        let unreadCount = CodexResetAlertStore.shared.displayUnread.count
+        if unreadCount > 0 {
+            presentResetAlert(unreadCount: unreadCount)
             return
         }
         resetAlertTimer?.invalidate()
@@ -859,7 +860,7 @@ final class StatusBarController {
 
     /// A native button image works in menu-bar replicas as well as the main
     /// screen. Keep quota geometry visible while only Codex signals unread updates.
-    private func presentResetAlert() {
+    private func presentResetAlert(unreadCount: Int) {
         guard let button = statusItem?.button else { return }
         if !resetAlertActive {
             resetAlertActive = true
@@ -897,9 +898,8 @@ final class StatusBarController {
         let length = resetAlertImages.first?.size.width ?? button.bounds.width
         if statusItem?.length != length { statusItem?.length = length }
         let chinese = viewModel.appLanguage == .simplifiedChinese
-        let count = CodexResetAlertStore.shared.unread.count
-        let tooltip = dimmingTooltip((chinese ? "Codex 重置消息：\(count) 条未读。点击查看并确认已读。"
-            : "Codex reset updates: \(count) unread. Click to review and mark read.") + "\n" + quotaTooltip)
+        let tooltip = dimmingTooltip((chinese ? "Codex 重置消息：\(unreadCount) 条未读。点击查看并确认已读。"
+            : "Codex reset updates: \(unreadCount) unread. Click to review and mark read.") + "\n" + quotaTooltip)
         button.toolTip = tooltip
         button.setAccessibilityLabel(tooltip)
         drawResetAlertImage()
