@@ -1660,10 +1660,10 @@ enum MenuBarTaskChaseQueueMotion {
     /// 尾迹占全波长的比例：亮度在 70% 处归零，后 30% 留空参与构成接头亮度谷。
     static let visibleTailFraction: CGFloat = 0.7
     /// 头部珠点占可见尾迹的比例：恒亮加粗，且不受剩余/消耗段压暗影响。
-    static let beadFraction: CGFloat = 0.3
+    static let beadFraction: CGFloat = 0.5
     /// 尾迹衰减指数：陡于均匀分布的 0.65，避免长亮尾在队列里糊成一条。
     static let fadeExponent: CGFloat = 1.6
-    static let beadLineWidth: CGFloat = 1.45
+    static let beadLineWidth: CGFloat = 1.9
     static let tailLineWidth: CGFloat = 1.15
 
     /// 第 N 道波的波长（可见弧度数）：队列装不下时按任务数收缩，单波不放大。
@@ -2202,7 +2202,13 @@ final class StatusBarCompactRingView: NSView {
             let head = MenuBarTaskEnergyMotion.orbitPosition(phase: taskOrbitPhase)
                 + CGFloat(waveIndex) * slot
             let segmentWidth = tailSpan / CGFloat(segmentCount)
-            for segmentIndex in 0 ..< segmentCount {
+            // A single continuous stroke keeps the head solid at menu-bar size.
+            let beadSegments = Int(CGFloat(segmentCount) * MenuBarTaskChaseQueueMotion.beadFraction)
+            drawChaseArcSegment(
+                center: center, radius: radius,
+                start: head, end: head + CGFloat(beadSegments) * segmentWidth,
+                remainingFraction: remainingFraction, isBead: true, opacity: 1, alpha: alpha)
+            for segmentIndex in beadSegments ..< segmentCount {
                 let start = head + CGFloat(segmentIndex) * segmentWidth
                 let distance = (CGFloat(segmentIndex) + 0.5) / CGFloat(segmentCount)
                 drawChaseArcSegment(
@@ -2211,7 +2217,7 @@ final class StatusBarCompactRingView: NSView {
                     start: start,
                     end: start + segmentWidth,
                     remainingFraction: remainingFraction,
-                    isBead: distance < MenuBarTaskChaseQueueMotion.beadFraction,
+                    isBead: false,
                     opacity: MenuBarTaskChaseQueueMotion.tailOpacity(
                         distanceFromHead: distance),
                     alpha: alpha)
@@ -2257,7 +2263,7 @@ final class StatusBarCompactRingView: NSView {
                     startFraction: start,
                     endFraction: end,
                     color: base.withAlphaComponent(
-                        min(1, alpha * opacity * dimming * 0.78)),
+                        min(1, alpha * opacity * dimming * (isBead ? 1 : 0.78))),
                     cutsOutTemplate: !consumed,
                     lineWidth: isBead
                         ? MenuBarTaskChaseQueueMotion.beadLineWidth

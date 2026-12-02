@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 struct QuotaConsumptionForecast: Equatable {
     let lookbackIntervals: Int
@@ -6,6 +7,89 @@ struct QuotaConsumptionForecast: Equatable {
     let startsAt: Date
     let startingRemaining: Double
     let exhaustsAt: Date
+}
+
+/// A forecast clipped to the portion of the current quota window visible in the chart.
+///
+/// The chart uses this value for both drawing and hit testing so that a forecast
+/// which continues past the reset boundary still has a single, consistent endpoint.
+struct QuotaForecastSegment: Equatable {
+    let forecast: QuotaConsumptionForecast
+    let endDate: Date
+    let remainingAtEnd: Double
+    let exhaustsInWindow: Bool
+
+    init?(forecast: QuotaConsumptionForecast, windowEnd: Date) {
+        guard windowEnd > forecast.startsAt,
+              forecast.exhaustsAt > forecast.startsAt,
+              forecast.consumptionPerSecond.isFinite,
+              forecast.consumptionPerSecond > 0,
+              forecast.startingRemaining.isFinite,
+              forecast.startingRemaining > 0 else {
+            return nil
+        }
+
+        self.forecast = forecast
+        self.endDate = min(forecast.exhaustsAt, windowEnd)
+        self.remainingAtEnd = max(
+            0,
+            forecast.startingRemaining
+                - forecast.consumptionPerSecond * endDate.timeIntervalSince(forecast.startsAt))
+        self.exhaustsInWindow = forecast.exhaustsAt <= windowEnd
+    }
+
+    /// Returns the closest segment within `tolerance` points of `location`.
+    ///
+    /// The input order is preserved for equal-distance segments, which keeps
+    /// hover selection stable when multiple forecast lines overlap.
+    static func hitTest(
+        _ location: CGPoint,
+        segments: [(start: CGPoint, end: CGPoint)],
+        tolerance: CGFloat
+    ) -> Int? {
+        guard tolerance.isFinite, tolerance >= 0 else { return nil }
+
+        let toleranceSquared = tolerance * tolerance
+        var closestIndex: Int?
+        var closestDistanceSquared = toleranceSquared
+
+        for (index, segment) in segments.enumerated() {
+            let distanceSquared = squaredDistance(
+                from: location,
+                to: segment.start,
+                and: segment.end)
+            guard distanceSquared <= toleranceSquared else { continue }
+            if closestIndex == nil || distanceSquared < closestDistanceSquared {
+                closestIndex = index
+                closestDistanceSquared = distanceSquared
+            }
+        }
+
+        return closestIndex
+    }
+
+    private static func squaredDistance(
+        from point: CGPoint,
+        to start: CGPoint,
+        and end: CGPoint
+    ) -> CGFloat {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let lengthSquared = dx * dx + dy * dy
+        guard lengthSquared > 0 else {
+            let x = point.x - start.x
+            let y = point.y - start.y
+            return x * x + y * y
+        }
+
+        let projection = ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared
+        let t = min(max(projection, 0), 1)
+        let closestX = start.x + t * dx
+        let closestY = start.y + t * dy
+        let x = point.x - closestX
+        let y = point.y - closestY
+        return x * x + y * y
+    }
 }
 
 enum QuotaConsumptionForecaster {

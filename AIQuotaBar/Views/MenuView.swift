@@ -1750,14 +1750,31 @@ private struct QuotaAreaChart: View {
                     drawAxes(context: &context, layout: layout)
                     drawTimeTicks(context: &context, layout: layout)
                     drawPaceGuide(context: &context, layout: layout)
-                    drawForecasts(context: &context, layout: layout)
+                    drawForecasts(
+                        context: &context,
+                        layout: layout,
+                        hoveredIndex: hoveredForecastIndex(in: layout))
                     drawSeries(context: &context, layout: layout)
                     drawHoveredGuide(context: &context, layout: layout)
                 }
 
+                // Keep the observed point authoritative at the shared forecast
+                // origin. The forecast takes over once the pointer leaves the
+                // latest sample's small hit area.
                 if let hoveredSample = hoveredSample(in: layout) {
-                    ChartCallout(text: hoverText(for: hoveredSample))
-                        .position(calloutPosition(for: hoveredSample, layout: layout))
+                    let text = hoverText(for: hoveredSample)
+                    ChartCallout(text: text)
+                        .position(calloutPosition(
+                            for: plottedPoint(for: hoveredSample, layout: layout),
+                            layout: layout,
+                            width: calloutWidth(for: text)))
+                } else if let hoveredForecast = hoveredForecast(in: layout) {
+                    let text = forecastText(for: hoveredForecast)
+                    ChartCallout(text: text)
+                        .position(calloutPosition(
+                            for: forecastAnchor(for: hoveredForecast, layout: layout),
+                            layout: layout,
+                            width: calloutWidth(for: text)))
                 }
             }
             .contentShape(Rectangle())
@@ -1951,42 +1968,51 @@ private struct QuotaAreaChart: View {
 
     private func drawForecasts(
         context: inout GraphicsContext,
-        layout: QuotaChartLayout
+        layout: QuotaChartLayout,
+        hoveredIndex: Int?
     ) {
-        guard windowOverride == nil, let windowEnd = model.endTime else { return }
-        let forecasts = QuotaConsumptionForecaster.forecasts(
-            samples: samples,
-            isPercentMode: model.isCurrentIntervalPercentMode,
-            maximumLookbackIntervals: forecastLookbackIntervals,
-            maximumSampleGap: maximumForecastSampleGap)
+        let segments = forecastSegments()
+        guard !segments.isEmpty else { return }
 
-        for (index, forecast) in forecasts.enumerated() {
-            let endDate = min(forecast.exhaustsAt, windowEnd)
-            guard endDate > forecast.startsAt else { continue }
-            let remainingAtEnd = max(
-                0,
-                forecast.startingRemaining
-                    - forecast.consumptionPerSecond
-                    * endDate.timeIntervalSince(forecast.startsAt))
+        for (index, segment) in segments.enumerated() {
+            let forecast = segment.forecast
+            let start = CGPoint(
+                x: xPosition(for: forecast.startsAt, layout: layout),
+                y: yPosition(forRemaining: forecast.startingRemaining, layout: layout))
+            let end = CGPoint(
+                x: xPosition(for: segment.endDate, layout: layout),
+                y: yPosition(forRemaining: segment.remainingAtEnd, layout: layout))
             let opacities = [0.62, 0.44, 0.31, 0.22, 0.15]
-            let opacity = opacities[min(index, opacities.count - 1)]
+            let isHovered = index == hoveredIndex
+            let opacity = isHovered ? 0.92 : opacities[min(index, opacities.count - 1)]
 
             var path = Path()
-            path.move(to: CGPoint(
-                x: xPosition(for: forecast.startsAt, layout: layout),
-                y: yPosition(
-                    forRemaining: forecast.startingRemaining,
-                    layout: layout)))
-            path.addLine(to: CGPoint(
-                x: xPosition(for: endDate, layout: layout),
-                y: yPosition(forRemaining: remainingAtEnd, layout: layout)))
+            path.move(to: start)
+            path.addLine(to: end)
             context.stroke(
                 path,
                 with: .color(tint.opacity(opacity)),
                 style: StrokeStyle(
-                    lineWidth: 1,
+                    lineWidth: isHovered ? 2 : 1,
                     lineCap: .round,
                     dash: [5, 4]))
+
+            // A forecast that reaches zero gets a small endpoint marker. The
+            // selected forecast is enlarged so the exhaustion time is easy to
+            // associate with the line being inspected.
+            if segment.exhaustsInWindow {
+                let radius: CGFloat = isHovered ? 4 : 2.5
+                let marker = CGRect(
+                    x: end.x - radius,
+                    y: end.y - radius,
+                    width: radius * 2,
+                    height: radius * 2)
+                context.fill(Path(ellipseIn: marker), with: .color(.white))
+                context.stroke(
+                    Path(ellipseIn: marker),
+                    with: .color(tint.opacity(opacity)),
+                    lineWidth: isHovered ? 1.5 : 1)
+            }
         }
     }
 
@@ -2003,40 +2029,64 @@ private struct QuotaAreaChart: View {
     }
 
     private func drawHoveredGuide(context: inout GraphicsContext, layout: QuotaChartLayout) {
-        guard let hoveredSample = hoveredSample(in: layout) else { return }
+        if let hoveredSample = hoveredSample(in: layout) {
+            let point = plottedPoint(for: hoveredSample, layout: layout)
 
-        let point = plottedPoint(for: hoveredSample, layout: layout)
-
-        var guide = Path()
-        guide.move(to: CGPoint(x: point.x, y: layout.plotRect.minY))
-        guide.addLine(to: CGPoint(x: point.x, y: layout.plotRect.maxY))
-        context.stroke(guide, with: .color(tint.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-
-        // 超额时补一条水平参考线：从当前点一路拉到右边界。
-        //
-        // 它和那条斜向的匀速虚线是一对 —— 斜线说"按匀速你本该在这儿"，横线说
-        // "你现在实际在这儿"，两条线之间的横向距离就是提前透支掉的时间窗。
-        // 只画斜线的话，那个交叉点要靠眼睛在图上比；画了横线，交叉位置直接
-        // 落在实线上，一眼能读出"我提前用了多少"。
-        //
-        // 用 tint 而不是写死绿色：这条线属于预测线那一族，用同族的颜色才不会
-        // 被当成数据；而曲线本身在重度超额时会变成橙色/红色，这时候一根绿线
-        // 反而和它对不上。用 stage 判定而不是 deltaPercent 的正负 —— 这两个
-        // 符号约定在代码里是相反的（见 AppLanguage.paceLabel 与
-        // currentIntervalPaceDeltaPercent），看 stage 不会踩错。
-        if isInDeficit {
-            var reference = Path()
-            reference.move(to: CGPoint(x: point.x, y: point.y))
-            reference.addLine(to: CGPoint(x: layout.plotRect.maxX, y: point.y))
+            var guide = Path()
+            guide.move(to: CGPoint(x: point.x, y: layout.plotRect.minY))
+            guide.addLine(to: CGPoint(x: point.x, y: layout.plotRect.maxY))
             context.stroke(
-                reference,
-                with: .color(tint.opacity(0.55)),
-                style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [5, 4]))
+                guide,
+                with: .color(tint.opacity(0.35)),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+
+            // When usage is ahead of the even pace, keep the horizontal
+            // reference that shows the time already spent ahead of schedule.
+            if isInDeficit {
+                var reference = Path()
+                reference.move(to: CGPoint(x: point.x, y: point.y))
+                reference.addLine(to: CGPoint(x: layout.plotRect.maxX, y: point.y))
+                context.stroke(
+                    reference,
+                    with: .color(tint.opacity(0.55)),
+                    style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [5, 4]))
+            }
+
+            let markerRect = CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)
+            context.fill(Path(ellipseIn: markerRect), with: .color(.white))
+            context.stroke(Path(ellipseIn: markerRect), with: .color(tint), lineWidth: 2)
+            return
         }
 
-        let markerRect = CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)
-        context.fill(Path(ellipseIn: markerRect), with: .color(.white))
-        context.stroke(Path(ellipseIn: markerRect), with: .color(tint), lineWidth: 2)
+        if let forecastIndex = hoveredForecastIndex(in: layout) {
+            let segments = forecastSegments()
+            guard segments.indices.contains(forecastIndex) else { return }
+            let segment = segments[forecastIndex]
+            let end = CGPoint(
+                x: xPosition(for: segment.endDate, layout: layout),
+                y: yPosition(forRemaining: segment.remainingAtEnd, layout: layout))
+
+            var guide = Path()
+            guide.move(to: CGPoint(x: end.x, y: layout.plotRect.minY))
+            guide.addLine(to: CGPoint(x: end.x, y: layout.plotRect.maxY))
+            context.stroke(
+                guide,
+                with: .color(tint.opacity(0.28)),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+
+            // Keep the selected segment visually connected to the latest
+            // observed point and its predicted exhaustion/reset boundary.
+            let endpointRadius: CGFloat = segment.exhaustsInWindow ? 5 : 4
+            let endpoint = CGRect(
+                x: end.x - endpointRadius,
+                y: end.y - endpointRadius,
+                width: endpointRadius * 2,
+                height: endpointRadius * 2)
+            context.fill(Path(ellipseIn: endpoint), with: .color(.white))
+            context.stroke(Path(ellipseIn: endpoint), with: .color(tint), lineWidth: 2)
+
+            return
+        }
     }
 
     private func plottedSamples(in layout: QuotaChartLayout) -> [CGPoint] {
@@ -2049,6 +2099,63 @@ private struct QuotaAreaChart: View {
             effective = sorted
         }
         return effective.map { plottedPoint(for: $0, layout: layout) }
+    }
+
+    private func forecastSegments() -> [QuotaForecastSegment] {
+        guard windowOverride == nil, let windowEnd = model.endTime else { return [] }
+        let forecasts = QuotaConsumptionForecaster.forecasts(
+            samples: samples,
+            isPercentMode: model.isCurrentIntervalPercentMode,
+            maximumLookbackIntervals: forecastLookbackIntervals,
+            maximumSampleGap: maximumForecastSampleGap)
+        return forecasts.compactMap {
+            QuotaForecastSegment(forecast: $0, windowEnd: windowEnd)
+        }
+    }
+
+    private func forecastScreenSegments(
+        in layout: QuotaChartLayout
+    ) -> [(start: CGPoint, end: CGPoint)] {
+        forecastSegments().map { segment in
+            (
+                start: CGPoint(
+                    x: xPosition(for: segment.forecast.startsAt, layout: layout),
+                    y: yPosition(
+                        forRemaining: segment.forecast.startingRemaining,
+                        layout: layout)),
+                end: CGPoint(
+                    x: xPosition(for: segment.endDate, layout: layout),
+                    y: yPosition(forRemaining: segment.remainingAtEnd, layout: layout))
+            )
+        }
+    }
+
+    private func hoveredForecastIndex(in layout: QuotaChartLayout) -> Int? {
+        guard let hoverLocation,
+              layout.plotRect.insetBy(dx: -8, dy: -8).contains(hoverLocation) else {
+            return nil
+        }
+        guard hoveredSample(in: layout) == nil else { return nil }
+        return QuotaForecastSegment.hitTest(
+            hoverLocation,
+            segments: forecastScreenSegments(in: layout),
+            tolerance: 8)
+    }
+
+    private func hoveredForecast(in layout: QuotaChartLayout) -> QuotaForecastSegment? {
+        guard let index = hoveredForecastIndex(in: layout) else { return nil }
+        let segments = forecastSegments()
+        guard segments.indices.contains(index) else { return nil }
+        return segments[index]
+    }
+
+    private func forecastAnchor(
+        for segment: QuotaForecastSegment,
+        layout: QuotaChartLayout
+    ) -> CGPoint {
+        CGPoint(
+            x: xPosition(for: segment.endDate, layout: layout),
+            y: yPosition(forRemaining: segment.remainingAtEnd, layout: layout))
     }
 
     private func plottedPoint(for sample: ModelQuotaSample, layout: QuotaChartLayout) -> CGPoint {
@@ -2090,10 +2197,17 @@ private struct QuotaAreaChart: View {
             return nil
         }
 
-        return samples.min { lhs, rhs in
+        guard let nearest = samples.min(by: { lhs, rhs in
             abs(xPosition(for: lhs.timestamp, layout: layout) - hoverLocation.x) <
                 abs(xPosition(for: rhs.timestamp, layout: layout) - hoverLocation.x)
-        }
+        }) else { return nil }
+
+        // A sample tooltip should describe a point the pointer is actually
+        // inspecting. Without this bound, a pointer in the future blank area
+        // would keep snapping to the last refresh and look like a prediction.
+        let distance = abs(xPosition(for: nearest.timestamp, layout: layout) - hoverLocation.x)
+        guard distance <= 10 else { return nil }
+        return nearest
     }
 
     private func hoverText(for sample: ModelQuotaSample) -> String {
@@ -2106,10 +2220,84 @@ private struct QuotaAreaChart: View {
         return "\(tooltipTimeText(for: sample.timestamp)) · \(value)"
     }
 
-    private func calloutPosition(for sample: ModelQuotaSample, layout: QuotaChartLayout) -> CGPoint {
-        let point = plottedPoint(for: sample, layout: layout)
-        let tooltipWidth: CGFloat = 120
-        let x = min(max(point.x, tooltipWidth / 2), layout.size.width - tooltipWidth / 2)
+    private func forecastText(for segment: QuotaForecastSegment) -> String {
+        let time = forecastTimeText(for: segment.forecast.exhaustsAt)
+        if segment.exhaustsInWindow {
+            let duration = forecastDurationText(
+                segment.forecast.exhaustsAt.timeIntervalSince(segment.forecast.startsAt))
+            switch language {
+            case .simplifiedChinese:
+                return "预计用完 \(time)（约 \(duration)）"
+            case .english:
+                return "Runs out around \(time) (about \(duration))"
+            }
+        }
+
+        let value: String
+        if model.isCurrentIntervalPercentMode {
+            value = "\(Int(segment.remainingAtEnd.rounded()))%"
+        } else {
+            value = "\(Int(segment.remainingAtEnd.rounded()))"
+        }
+        switch language {
+        case .simplifiedChinese:
+            return "预计重置时剩余 \(value)"
+        case .english:
+            return "At reset: \(value) left"
+        }
+    }
+
+    private func forecastDurationText(_ seconds: TimeInterval) -> String {
+        let safeSeconds = max(seconds, 60)
+        let minutes = max(1, Int((safeSeconds / 60).rounded()))
+        if minutes < 60 {
+            switch language {
+            case .simplifiedChinese: return "\(minutes) 分钟"
+            case .english: return "\(minutes) min"
+            }
+        }
+
+        let hours = safeSeconds / 3_600
+        if hours < 24 {
+            let roundedHours = (hours * 10).rounded() / 10
+            let number = roundedHours.rounded() == roundedHours
+                ? String(Int(roundedHours))
+                : String(format: "%.1f", roundedHours)
+            switch language {
+            case .simplifiedChinese: return "\(number) 小时"
+            case .english: return "\(number) hr"
+            }
+        }
+
+        let days = hours / 24
+        let roundedDays = (days * 10).rounded() / 10
+        let number = roundedDays.rounded() == roundedDays
+            ? String(Int(roundedDays))
+            : String(format: "%.1f", roundedDays)
+        switch language {
+        case .simplifiedChinese: return "\(number) 天"
+        case .english: return "\(number) days"
+        }
+    }
+
+    private func forecastTimeText(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = .current
+        formatter.locale = .current
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func calloutWidth(for text: String) -> CGFloat {
+        min(max(120, CGFloat(text.count) * 5.5 + 18), 190)
+    }
+
+    private func calloutPosition(
+        for point: CGPoint,
+        layout: QuotaChartLayout,
+        width: CGFloat
+    ) -> CGPoint {
+        let x = min(max(point.x, width / 2 + 4), layout.size.width - width / 2 - 4)
         let y = max(point.y - 18, 12)
         return CGPoint(x: x, y: y)
     }
