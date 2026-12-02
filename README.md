@@ -25,13 +25,17 @@ AI coding work is hard to manage when quota, network routes, and Mac sleep setti
   <img src="./docs/images/control-center.png" alt="AI Quota Bar control center" width="342">
 </p>
 
+## v1.39.9 · Forecast hover tooltips, brighter comet heads, expiring reset reminders
+
+In the quota chart, hover a dashed forecast line to see when it runs out or what remains at reset. Observed samples keep priority; the blank future area no longer shows the last refresh. The menu bar ring's comet head is now a wider, fully opaque arc with the same frame rate and fewer drawn segments. Codex reset reminders now share the inbox's 24-hour window, so updates that leave the panel stop flashing and notifying. [Release notes](./docs/releases/v1.39.9.en.md)
+
 ## v1.39.8 · Accessibility setup from the right-click menu
 
 Right-click the menu bar icon and choose **Open Settings** at the top. If brightness keys or keyboard restore needs Accessibility, the notice takes you straight to the macOS Accessibility list. Turn on AI Quota Bar. If the app is missing, drag its icon from the floating guide into the list and turn it on.
 
 If the switch is already on after an upgrade and the notice persists, select the old AI Quota Bar entry, click the minus button, then drag the current app back in. The guide stays beside System Settings. Both the guide and the menu notice disappear when the app detects the grant. [Release notes](./docs/releases/v1.39.8.en.md)
 
-In the v1.39.8 download, old unread Codex reset announcements can keep the menu bar flashing after they leave the inbox. The macOS source fix limits flashing and repeated notifications to the same 24-hour window as the inbox. [Unreleased fix](./docs/releases/unreleased-reset-alert-expiry.en.md)
+The v1.39.8 download could keep the menu bar flashing for old unread Codex reset announcements after they left the inbox. v1.39.9 limits flashing and repeated notifications to the same 24-hour window as the inbox. [Release notes](./docs/releases/v1.39.9.en.md)
 
 ## v1.39.7 · Magic Keyboard brightness after reconnect
 
@@ -97,7 +101,7 @@ Optional **Settings → General → Account display → Mask accounts in menus**
 
 [Release notes](./docs/releases/v1.39.1.en.md) · [Reset inbox guide](./docs/codex-reset-alerts.md)
 
-Public reset announcements come from codex-reset.com and codex-resets.com. Recent unread updates repeat every five minutes until acknowledged. Opening a source or closing a notification does not mark it read. The panel shows the last 24 hours, including the latest explicit reset signal after acknowledgement. Individual updates can be dismissed. Older entries stay archived locally for deduplication. The unreleased macOS fix also stops reminders when updates leave the 24-hour window. These third-party announcements do not prove that your account’s quota has reset.
+Public reset announcements come from codex-reset.com and codex-resets.com. Recent unread updates repeat every five minutes until acknowledged. Opening a source or closing a notification does not mark it read. The panel shows the last 24 hours, including the latest explicit reset signal after acknowledgement. Individual updates can be dismissed. Older entries stay archived locally for deduplication. Since v1.39.9, reminders also stop when updates leave the 24-hour window. These third-party announcements do not prove that your account’s quota has reset.
 
 ## Windows v1.38.6-beta.1 · Native tray app
 
@@ -107,8 +111,9 @@ Unzip and run `AIQuotaBar/AIQuotaBar.exe` on 64-bit Windows 10 or later. The ZIP
 
 This beta includes Codex OAuth quota with CLI fallback, Kimi/GLM/MiniMax quota, Clash routes and connections, local usage, a read-only mobile dashboard and Codex task sleep protection. Settings → Providers manages per-account sharing and watched emails, with immediate Watch saves and refresh requests. Sharing is off by default; anyone knowing a shared email can query its published quota without joining a team. Provider credentials stay local.
 
-| Capability | macOS v1.39.8 | Windows v1.38.6-beta.1 |
+| Capability | macOS v1.39.9 | Windows v1.38.6-beta.1 |
 | --- | --- | --- |
+| Forecast exhaustion tooltip and comet head | v1.39.9: hover forecast lines; brighter ring comet heads | Unavailable |
 | Accessibility setup | Right-click menu notice and floating drag guide | Unavailable |
 | Bluetooth Magic Keyboard brightness | Automatically restored on supported models | Unavailable |
 | All rings with companion apps closed | v1.39.6: Always visible overrides Follow running apps | No equivalent ring controls |
@@ -126,7 +131,7 @@ This beta includes Codex OAuth quota with CLI fallback, Kimi/GLM/MiniMax quota, 
 | Provider account management and source selection | Full Mac UI | Not at full parity |
 | Team creation/join and member views | Available in app | Client interfaces exist; desktop onboarding remains incomplete |
 | Per-display Dim / brightness keys / credential mirror | Available | Not ported |
-| Public reset inbox and Dim status badge | Available. The fix for expired reset reminders is unreleased | Not ported |
+| Public reset inbox and Dim status badge | v1.39.9: expired reset reminders stop after 24 hours | Not ported |
 | Menu account masking | Available; opt-in, menus only | Not implemented |
 | Updates | Mac installer | Check/reminder and release-page link; replace ZIP manually |
 

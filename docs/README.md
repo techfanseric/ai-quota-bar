@@ -26,6 +26,10 @@
 
 ## 发布说明
 
+- [macOS v1.39.9 · 预测线悬停显示用完时间，彗尾波头更清晰，过期重置提醒停止](./releases/v1.39.9.zh-CN.md) · [English](./releases/v1.39.9.en.md)；[发布验证记录](./releases/v1.39.9-checklist.md)
+
+- [已纳入 v1.39.9 · Codex 重置提醒在 24 小时后停止](./releases/unreleased-reset-alert-expiry.zh-CN.md)：[本地验证记录](./releases/unreleased-reset-alert-expiry-checklist.md)，仅 macOS。
+
 - [macOS v1.39.8 · 右键菜单辅助功能授权指南](./releases/v1.39.8.zh-CN.md) · [English](./releases/v1.39.8.en.md)
 
 - [macOS v1.39.7 · Magic Keyboard、Dim 授权与可选 Magpie](./releases/v1.39.7.zh-CN.md) · [English](./releases/v1.39.7.en.md)
