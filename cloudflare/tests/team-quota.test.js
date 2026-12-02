@@ -73,9 +73,12 @@ test('legacy shared data and D1 are admin-only; device/team sessions never eleva
 test('admin quota detail shows every team latest snapshot; admin-only and team-scoped',async()=>{
  const {env}=setup();const a=await createTeam(env,'Team A'),b=await createTeam(env,'Team B');
  const ta=await join(env,a.inviteCode,'Alice','same-device','secret-a'),tb=await join(env,b.inviteCode,'Bob','same-device','secret-b');
- await upload(env,ta,[model()],{sampledAt:'2026-09-01T00:00:00Z'});
- await upload(env,ta,[{...model(),currentIntervalRemaining:10}],{sampledAt:'2026-09-01T02:00:00Z'});
- await upload(env,tb,[{...model('kimi','other@example.test'),weeklyRemaining:55}],{sampledAt:'2026-09-01T03:00:00Z'});
+ // Sample uploads prune anything older than the 90-day retention window, so the
+ // fixture must stay relative to the clock instead of using a fixed date.
+ const base=Date.now()-86400000;
+ await upload(env,ta,[model()],{sampledAt:new Date(base).toISOString()});
+ await upload(env,ta,[{...model(),currentIntervalRemaining:10}],{sampledAt:new Date(base+2*3600000).toISOString()});
+ await upload(env,tb,[{...model('kimi','other@example.test'),weeklyRemaining:55}],{sampledAt:new Date(base+3*3600000).toISOString()});
  for(const headers of [auth(ta),auth(env.SYNC_TOKEN),{cookie:await loginSession(env,a)}])assert.equal((await call(env,'/v1/admin/data/quota',{headers})).status,401);
  const login=await post(env,'/v1/admin/login',{password:env.OPS_ADMIN_SECRET},{origin:'https://test.invalid'}),adminCookie=login.response.headers.get('set-cookie').split(';')[0];
  const all=await call(env,'/v1/admin/data/quota',{headers:{cookie:adminCookie}});assert.equal(all.status,200);
