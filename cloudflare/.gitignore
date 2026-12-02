@@ -2,4 +2,4 @@
 .deploy-token
 .wrangler/
 wrangler.toml
-node_modules/
+node_modules
