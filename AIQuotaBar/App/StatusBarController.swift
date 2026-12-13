@@ -88,7 +88,10 @@ final class StatusBarController {
 
     private let statusView = StatusBarContentView()
     private let connectivityMonitor = CodexConnectivityMonitor()
-    private let clashRouteViewModel = ClashRouteViewModel()
+    private lazy var clashRouteViewModel = ClashRouteViewModel(
+        onManualRouteChange: { [weak self] in
+            self?.connectivityMonitor.recheckNow()
+        })
     private let clashConnectionViewModel = ClashConnectionViewModel()
     private(set) lazy var mobileDashboardService =
         MobileDashboardService(
@@ -663,7 +666,7 @@ final class StatusBarController {
             guard let self else { return }
 
             let outcome = await clashRouteViewModel.attemptAutomaticRecovery {
-                await self.connectivityMonitor.recheckNow() == .reachable
+                await self.connectivityMonitor.recheckNow()?.value ?? .unknown
             }
 
             switch outcome {

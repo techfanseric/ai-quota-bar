@@ -26,6 +26,7 @@
 
 ## 发布说明
 
+- [macOS v1.39.10 · 切换线路后立即复查 OpenAI 连通性](./releases/v1.39.10.zh-CN.md) · [English](./releases/v1.39.10.en.md) · [发布验证记录](./releases/v1.39.10-checklist.md)
 - [macOS v1.39.9 · 预测线悬停显示用完时间，彗尾波头更清晰，过期重置提醒停止](./releases/v1.39.9.zh-CN.md) · [English](./releases/v1.39.9.en.md)；[发布验证记录](./releases/v1.39.9-checklist.md)
 
 - [已纳入 v1.39.9 · Codex 重置提醒在 24 小时后停止](./releases/unreleased-reset-alert-expiry.zh-CN.md)：[本地验证记录](./releases/unreleased-reset-alert-expiry-checklist.md)，仅 macOS。

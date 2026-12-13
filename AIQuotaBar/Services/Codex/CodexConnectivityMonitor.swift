@@ -74,42 +74,24 @@ final class CodexConnectivityMonitor {
     private(set) var state: CodexConnectivityState = .unknown
     private(set) var checkSequence = 0
 
-    private let checker: CodexConnectivityChecker
+    private let makeChecker: () -> CodexConnectivityChecker
     private let delayProvider: @Sendable () -> TimeInterval
-    private var monitoringTask: Task<Void, Never>?
+    private var monitoringTask: Task<CodexConnectivityState, Never>?
 
     init(
-        checker: CodexConnectivityChecker = .live(),
+        checker: CodexConnectivityChecker? = nil,
         delayProvider: @escaping @Sendable () -> TimeInterval = {
             jitteredInterval(unitRandom: Double.random(in: 0 ... 1))
         }
     ) {
-        self.checker = checker
+        self.makeChecker = { checker ?? .live() }
         self.delayProvider = delayProvider
     }
 
     func start() {
         guard monitoringTask == nil else { return }
 
-        let checker = checker
-        let delayProvider = delayProvider
-        monitoringTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                let nextState = await checker.check()
-                guard !Task.isCancelled else { return }
-                guard self != nil else { return }
-                self?.state = nextState
-                self?.checkSequence += 1
-
-                let delay = max(1, delayProvider())
-                let nanoseconds = UInt64(delay * 1_000_000_000)
-                do {
-                    try await Task.sleep(nanoseconds: nanoseconds)
-                } catch {
-                    return
-                }
-            }
-        }
+        scheduleCheck(using: makeChecker())
     }
 
     func stop() {
@@ -117,14 +99,33 @@ final class CodexConnectivityMonitor {
         monitoringTask = nil
     }
 
-    /// Runs an immediate probe with a new URLSession so a freshly selected
-    /// Clash route is not masked by a pooled connection from the previous route.
+    /// Replace both the in-flight probe and its connection pool. Keep the
+    /// last confirmed state visible until the new route answers.
     @discardableResult
-    func recheckNow() async -> CodexConnectivityState {
-        let nextState = await CodexConnectivityChecker.live().check()
-        state = nextState
-        checkSequence += 1
-        return nextState
+    func recheckNow() -> Task<CodexConnectivityState, Never>? {
+        guard let monitoringTask else { return nil }
+        monitoringTask.cancel()
+        return scheduleCheck(using: makeChecker())
+    }
+
+    @discardableResult
+    private func scheduleCheck(
+        using checker: CodexConnectivityChecker, after delay: TimeInterval = 0
+    ) -> Task<CodexConnectivityState, Never> {
+        let task = Task { @MainActor [weak self] () -> CodexConnectivityState in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled, self != nil else { return .unknown }
+            let nextState = await checker.check()
+            guard !Task.isCancelled, let self else { return .unknown }
+            self.state = nextState
+            self.checkSequence += 1
+            self.scheduleCheck(using: checker, after: max(1, self.delayProvider()))
+            return nextState
+        }
+        monitoringTask = task
+        return task
     }
 
     nonisolated static func jitteredInterval(unitRandom: Double) -> TimeInterval {

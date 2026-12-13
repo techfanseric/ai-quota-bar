@@ -45,6 +45,7 @@ final class ClashRouteViewModel {
     private(set) var statusMessage: String?
     private(set) var switchHistory: [ClashRouteSwitchRecord]
 
+    private let onManualRouteChange: @MainActor () -> Void
     private let defaults: UserDefaults
     private let discovery: ClashConfigurationDiscovery
     private let switchHistoryStore: ClashRouteSwitchHistoryStore
@@ -54,8 +55,10 @@ final class ClashRouteViewModel {
 
     init(
         defaults: UserDefaults = .standard,
-        discovery: ClashConfigurationDiscovery = ClashConfigurationDiscovery()
+        discovery: ClashConfigurationDiscovery = ClashConfigurationDiscovery(),
+        onManualRouteChange: @escaping @MainActor () -> Void = {}
     ) {
+        self.onManualRouteChange = onManualRouteChange
         self.defaults = defaults
         self.discovery = discovery
         switchHistoryStore = ClashRouteSwitchHistoryStore(
@@ -148,6 +151,12 @@ final class ClashRouteViewModel {
 
     @discardableResult
     func selectRoute(_ routeName: String) async -> Bool {
+        guard await performSelection(routeName) else { return false }
+        onManualRouteChange()
+        return true
+    }
+
+    private func performSelection(_ routeName: String) async -> Bool {
         guard !isSwitching,
               let apiClient,
               let groupName else {
@@ -176,7 +185,7 @@ final class ClashRouteViewModel {
     }
 
     func attemptAutomaticRecovery(
-        connectivityProbe: @escaping @MainActor () async -> Bool
+        connectivityProbe: @escaping @MainActor () async -> CodexConnectivityState
     ) async -> ClashRecoveryOutcome {
         guard autoRecoveryEnabled else {
             return .needsAttention(shouldTestWhenShown: true)
@@ -222,11 +231,17 @@ final class ClashRouteViewModel {
         let originalRoute = selectedRouteName ?? "—"
         for candidate in candidates {
             if candidate.name != selectedRouteName {
-                let switched = await selectRoute(candidate.name)
+                let switched = await performSelection(candidate.name)
                 guard switched else { continue }
             }
 
-            if await connectivityProbe() {
+            switch await connectivityProbe() {
+            case .unknown:
+                // Monitoring stopped or a manual selection superseded this probe.
+                return .suppressed
+            case .unreachable:
+                continue
+            case .reachable:
                 return .recovered(
                     ClashRecoveryResult(
                         previousRoute: originalRoute,

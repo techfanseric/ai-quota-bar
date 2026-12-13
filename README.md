@@ -25,6 +25,10 @@ AI coding work is hard to manage when quota, network routes, and Mac sleep setti
   <img src="./docs/images/control-center.png" alt="AI Quota Bar control center" width="342">
 </p>
 
+## v1.39.10 · Immediate OpenAI checks after route changes
+
+When you switch Clash/Mihomo routes in AI Quota Bar or automatic recovery selects a route, your Mac immediately checks OpenAI over a fresh connection. The menu bar ring updates when the result arrives and ignores late responses from the previous route. [Release notes](./docs/releases/v1.39.10.en.md)
+
 ## v1.39.9 · Forecast hover tooltips, brighter comet heads, expiring reset reminders
 
 In the quota chart, hover a dashed forecast line to see when it runs out or what remains at reset. Observed samples keep priority; the blank future area no longer shows the last refresh. The menu bar ring's comet head is now a wider, fully opaque arc with the same frame rate and fewer drawn segments. Codex reset reminders now share the inbox's 24-hour window, so updates that leave the panel stop flashing and notifying. [Release notes](./docs/releases/v1.39.9.en.md)
@@ -111,7 +115,7 @@ Unzip and run `AIQuotaBar/AIQuotaBar.exe` on 64-bit Windows 10 or later. The ZIP
 
 This beta includes Codex OAuth quota with CLI fallback, Kimi/GLM/MiniMax quota, Clash routes and connections, local usage, a read-only mobile dashboard and Codex task sleep protection. Settings → Providers manages per-account sharing and watched emails, with immediate Watch saves and refresh requests. Sharing is off by default; anyone knowing a shared email can query its published quota without joining a team. Provider credentials stay local.
 
-| Capability | macOS v1.39.9 | Windows v1.38.6-beta.1 |
+| Capability | macOS v1.39.10 | Windows v1.38.6-beta.1 |
 | --- | --- | --- |
 | Forecast exhaustion tooltip and comet head | v1.39.9: hover forecast lines; brighter ring comet heads | Unavailable |
 | Accessibility setup | Right-click menu notice and floating drag guide | Unavailable |
@@ -125,6 +129,7 @@ This beta includes Codex OAuth quota with CLI fallback, Kimi/GLM/MiniMax quota, 
 | Codex / Kimi / GLM / MiniMax quota | Available | Available; source controls differ |
 | Codex Watch by email | Available | Available; changes save immediately |
 | Pace in collapsed Codex account rows | v1.39.6: same selected window as the remaining percentage | Unavailable |
+| Immediate OpenAI checks after route changes | v1.39.10 | Unavailable |
 | Clash/Mihomo routes and connections | Available | Available |
 | Task sleep protection | Four providers | Codex tasks |
 | Local usage and mobile dashboard | Available | Available; dashboard uses a subset of Mac data |
@@ -389,6 +394,8 @@ When ChatGPT or Codex stops connecting, right-click the menu bar icon. AI Quota 
 - Keep a filter such as a preferred country, then optionally let the app choose the fastest match when OpenAI is genuinely down.
 
 Automatic recovery is intentionally cautious. It does nothing when you merely open the panel, run a speed test, or enable the option. It starts only after both `openai.com` and `chatgpt.com` fail twice in a row, tries filtered routes from fastest to slowest, stops as soon as connectivity returns, and then sends a notification.
+
+When you switch Clash/Mihomo routes in AI Quota Bar or automatic recovery selects a route, your Mac immediately checks OpenAI over a fresh connection. The menu bar ring updates when the result arrives and ignores late responses from the previous route. With monitoring active, the check starts as soon as the switch succeeds, skipping the usual 8–12 second wait. The ring keeps its last confirmed state until chatgpt.com or openai.com responds, or both requests fail. Each request has a 3-second timeout.
 
 For safety, AI Quota Bar accepts only Clash/Mihomo controllers on this Mac (`127.0.0.1`, `localhost`, or `::1`).
 
