@@ -8,10 +8,38 @@ import XCTest
 @MainActor
 final class LeftMenuCodexAccountRenderTests: XCTestCase {
     func testRenderCodexAccountSectionToPNG() throws {
-        // 与本机 auth.json 对齐当前账号，命中「当前账号」判定。
-        CodexLocalUsageModel.shared.refreshCurrentAccount()
+        let usage = CodexLocalUsageModel.shared
+        let originalID = usage.currentAccountID
+        let originalLabels = usage.accountLabels
+        let keys = [LeftClickMenuDisplayPreferences.storageKey, AppLanguage.storageKey,
+                    UsageViewModel.pausedProvidersKey]
+        let saved = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
+        let storeURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: storeURL.lastPathComponent))
+        defer {
+            usage.currentAccountID = originalID
+            usage.accountLabels = originalLabels
+            saved.forEach { UserDefaults.standard.set($0.1, forKey: $0.0) }
+            defaults.removePersistentDomain(forName: storeURL.lastPathComponent)
+            try? FileManager.default.removeItem(at: storeURL)
+        }
+        usage.accountLabels["menu-fixture"] = "current@example.com"
+        usage.currentAccountID = "menu-fixture"
+        // 收起用量卡，避免 onAppear 刷新本机登录信息，预览只使用模拟账号。
+        var prefs = LeftClickMenuDisplayPreferences()
+        prefs.codexAccountCollapsed["current@example.com"] = true
+        prefs.save()
+        UserDefaults.standard.removeObject(forKey: UsageViewModel.pausedProvidersKey)
+        func makeViewModel() -> UsageViewModel {
+            UsageViewModel(
+                providerPresence: { _ in true },
+                utilizationStore: ModelUtilizationHistoryStore(directoryURL: storeURL),
+                quotaSampleStore: ModelQuotaSampleStore(directoryURL: storeURL),
+                watchStore: CodexWatchStore(defaults: defaults))
+        }
 
-        let viewModel = UsageViewModel(providerPresence: { _ in true })
+        let viewModel = makeViewModel()
+        viewModel.appLanguage = .english
         let now = Date()
         viewModel.providerUsageData = [
             .codex: UsageData(
@@ -21,7 +49,7 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
                 timestamp: now,
                 models: [
                     makeModel(
-                        account: "wangyang815@gmail.com",
+                        account: "current@example.com",
                         name: "Weekly",
                         detail: "Pro 20x · Mix · resets 10/01 20:36",
                         remainingPercent: 84,
@@ -48,7 +76,7 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
                         windowStart: now.addingTimeInterval(-9_000),
                         windowEnd: now.addingTimeInterval(9_000)),
                     makeModel(
-                        account: "marvaggarrett@gmail.com",
+                        account: "other@example.com",
                         name: "5h",
                         detail: "Pro · Cloud · resets 09/26 18:00",
                         remainingPercent: 100,
@@ -57,7 +85,7 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
                         windowStart: now.addingTimeInterval(-5 * 3_600),
                         windowEnd: now.addingTimeInterval(-30 * 60)),
                     makeModel(
-                        account: "marvaggarrett@gmail.com",
+                        account: "other@example.com",
                         name: "Weekly",
                         detail: "Cloud · resets 09/28 09:00",
                         remainingPercent: 79,
@@ -117,18 +145,40 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
             menu, width: MenuBarPanelLayout.width, height: 1_200,
             name: "leftmenu-default", to: outputDirectory)
 
+        let idleHeight = NSHostingView(rootView: menu).fittingSize.height
+        let longName = "a-very-long-codex-account-name@example.com"
+        viewModel.codexAccountUsage = MagpieAccountUsage(
+            state: .active([longName, "on-pace@example.com"]),
+            busyCounts: [longName: 3, "on-pace@example.com": 1],
+            unattributedRequests: 0, taskCounts: [longName: 2])
+        var activeMenu = menu
+        activeMenu.activeTaskCount = { $0 == .codex ? 3 : 0 }
+        try render(
+            activeMenu, width: MenuBarPanelLayout.width, height: 1_200,
+            name: "leftmenu-running", to: outputDirectory)
+
+        XCTAssertEqual(NSHostingView(rootView: activeMenu).fittingSize.height, idleHeight, accuracy: 0.5)
+        viewModel.appLanguage = .simplifiedChinese
+        try render(
+            activeMenu, width: MenuBarPanelLayout.width, height: 690,
+            name: "leftmenu-running-zh", to: outputDirectory)
+        try render(
+            activeMenu, width: MenuBarPanelLayout.width, height: 690,
+            name: "leftmenu-running-dark", to: outputDirectory, dark: true)
+
         let privacySuite = "LeftMenuRenderPrivacy.\(UUID())"
         let privacyDefaults = try XCTUnwrap(UserDefaults(suiteName: privacySuite))
         defer { privacyDefaults.removePersistentDomain(forName: privacySuite) }
         privacyDefaults.set(true, forKey: MenuAccountPrivacy.storageKey)
         try render(
-            menu.defaultAppStorage(privacyDefaults),
+            activeMenu.defaultAppStorage(privacyDefaults),
             width: MenuBarPanelLayout.width, height: 1_200,
             name: "leftmenu-masked", to: outputDirectory)
 
-        // 变体：当前账号组也是过期云端数据，验证展开态的快照行布局
+        // 变体：手动展开含过期云端数据的账号组，验证展开态的快照行布局
         // （行头 + 胶囊条 + 元数据，不退化成只剩周期行）。
-        let staleViewModel = UsageViewModel(providerPresence: { _ in true })
+        let staleViewModel = makeViewModel()
+        staleViewModel.toggleCodexAccountCollapsed("other@example.com", isCurrent: false)
         staleViewModel.providerUsageData = [
             .codex: UsageData(
                 provider: .codex,
@@ -137,7 +187,7 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
                 timestamp: now,
                 models: [
                     makeModel(
-                        account: "wangyang815@gmail.com",
+                        account: "other@example.com",
                         name: "5h",
                         detail: "Pro · Cloud · resets 09/26 18:00",
                         remainingPercent: 100,
@@ -146,7 +196,7 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
                         windowStart: now.addingTimeInterval(-6 * 3_600),
                         windowEnd: now.addingTimeInterval(-60 * 60)),
                     makeModel(
-                        account: "wangyang815@gmail.com",
+                        account: "other@example.com",
                         name: "Weekly",
                         detail: "Cloud · resets 10/01 20:36",
                         remainingPercent: 84,
@@ -234,14 +284,15 @@ final class LeftMenuCodexAccountRenderTests: XCTestCase {
         width: CGFloat,
         height: CGFloat,
         name: String,
-        to directory: URL
+        to directory: URL,
+        dark: Bool = false
     ) throws {
         let hostingView = NSHostingView(
             rootView: view
                 .background(Color(nsColor: .controlBackgroundColor))
-                .environment(\.colorScheme, .light)
+                .environment(\.colorScheme, dark ? .dark : .light)
                 .frame(width: width, height: height))
-        hostingView.appearance = NSAppearance(named: .aqua)
+        hostingView.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         hostingView.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
         hostingView.layoutSubtreeIfNeeded()
 

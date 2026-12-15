@@ -28,11 +28,41 @@ final class PointerBrightnessControllerTests: XCTestCase {
 
     func testMediaKeyDecodingHandlesReleaseAndRepeatWithoutConsumingOtherKeys() {
         XCTAssertEqual(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0a00)?.delta(fine: false), 6.25)
+        XCTAssertEqual(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0a00)?.isRepeat, false)
         XCTAssertEqual(BrightnessKeyPress(subtype: 8, data: (3 << 16) | 0x0a01)?.delta(fine: true), -1.5625)
+        XCTAssertEqual(BrightnessKeyPress(subtype: 8, data: (3 << 16) | 0x0a01)?.isRepeat, true)
         XCTAssertEqual(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0b00)?.isDown, false)
         XCTAssertNil(BrightnessKeyPress(subtype: 8, data: 0x0a00)) // Volume up
         XCTAssertNil(BrightnessKeyPress(subtype: 7, data: (2 << 16) | 0x0a00))
         XCTAssertNil(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0900))
+    }
+
+    func testNativeHoldStaysNativeWhenMacOnPhoneRestoresInternalDisplay() throws {
+        var routing = BrightnessKeyRouting()
+        let down = try XCTUnwrap(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0a00))
+        let repeated = try XCTUnwrap(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0a01))
+        let up = try XCTUnwrap(BrightnessKeyPress(subtype: 8, data: (2 << 16) | 0x0b00))
+        let builtIn = PointerBrightnessTarget(id: 1, key: "builtin", builtin: true)
+
+        XCTAssertEqual(routing.route(down) { nil }, .system)
+        XCTAssertEqual(routing.route(repeated) { builtIn }, .system)
+        XCTAssertEqual(routing.route(up) { builtIn }, .system)
+        XCTAssertEqual(routing.route(down) { builtIn }, .adjust(builtIn))
+    }
+
+    func testInterceptedHoldFollowsPointerAndForwardsReleaseAfterDisplayDisappears() throws {
+        var routing = BrightnessKeyRouting()
+        let down = try XCTUnwrap(BrightnessKeyPress(subtype: 8, data: (3 << 16) | 0x0a00))
+        let repeated = try XCTUnwrap(BrightnessKeyPress(subtype: 8, data: (3 << 16) | 0x0a01))
+        let up = try XCTUnwrap(BrightnessKeyPress(subtype: 8, data: (3 << 16) | 0x0b00))
+        let builtIn = PointerBrightnessTarget(id: 1, key: "builtin", builtin: true)
+        let external = PointerBrightnessTarget(id: 2, key: "external", builtin: false)
+
+        XCTAssertEqual(routing.route(down) { external }, .adjust(external))
+        XCTAssertEqual(routing.route(repeated) { nil }, .suppress)
+        XCTAssertEqual(routing.route(repeated) { builtIn }, .adjust(builtIn))
+        XCTAssertEqual(routing.route(up) { nil }, .system)
+        XCTAssertEqual(routing.route(repeated) { builtIn }, .system)
     }
 
     func testPointerRoutingHandlesScreensLeftAndAboveMainScreen() {

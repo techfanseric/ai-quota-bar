@@ -156,6 +156,23 @@ test('publishing replaces the whole set, so unsharing deletes', async () => {
   assert.equal((await call(env, '/v1/watch/quota?email=a%40example.com')).status, 404);
 });
 
+test('an unchanged fresh publish is a no-op, then refreshes after the heartbeat', async () => {
+  const { env, db } = setup();
+  const body = { publisher: 'mac-a', accounts: [account('a@example.com')] };
+  const first = await call(env, '/v1/watch/publish', { body });
+  const before = db.prepare('SELECT updated_at FROM watch_shared_quota').get().updated_at;
+  const second = await call(env, '/v1/watch/publish', { body });
+  assert.equal(second.body.unchanged, true);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM usage_team_limits').get().n, 1);
+  assert.equal(db.prepare('SELECT updated_at FROM watch_shared_quota').get().updated_at, before);
+
+  db.prepare('UPDATE watch_shared_quota SET updated_at=?').run(new Date(Date.now() - 31 * 60000).toISOString());
+  const third = await call(env, '/v1/watch/publish', { body });
+  assert.equal(third.body.unchanged, undefined);
+  assert.equal(third.body.published, 1);
+  assert.equal(first.status, 200);
+});
+
 test('one publisher cannot take over an address another publisher owns', async () => {
   const { env } = setup();
   await call(env, '/v1/watch/publish', { body: { publisher: 'mac-a', accounts: [account('a@example.com')] } });

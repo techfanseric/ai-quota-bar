@@ -1,6 +1,7 @@
 .PHONY: build run app sign stable-sign install stable-install pkg dmg package clean
 
 BUILD_DIR = .build
+INSTALL_BACKUP_ROOT ?=
 PRODUCT = AIQuotaBar.app
 APP_NAME = AIQuotaBar
 APP_DISPLAY_NAME = AI Quota Bar
@@ -90,13 +91,17 @@ run: build
 install: sign
 	@pkill -x $(APP_NAME) 2>/dev/null || true
 	@while pgrep -x $(APP_NAME) >/dev/null 2>&1; do sleep 0.1; done
-	@install_dir=$$(mktemp -d /tmp/aiquotabar-install.XXXXXX); \
+	@set -e; backup_root="$(INSTALL_BACKUP_ROOT)"; \
+		if [ -n "$$backup_root" ]; then mkdir -p "$$backup_root"; fi; \
+		install_dir=$$(mktemp -d "$${backup_root:-/tmp}/aiquotabar-install.XXXXXX"); \
 		if [ -d /Applications/$(PRODUCT) ]; then \
 			mv /Applications/$(PRODUCT) "$$install_dir/$(PRODUCT).previous"; \
 		fi; \
 		if cp -R dist/$(PRODUCT) /Applications/$(PRODUCT) \
 			&& open -n /Applications/$(PRODUCT); then \
-			rm -rf "$$install_dir"; \
+			if [ -n "$$backup_root" ] && [ -d "$$install_dir/$(PRODUCT).previous" ]; then \
+				echo "Previous installation: $$install_dir/$(PRODUCT).previous"; \
+			else rm -rf "$$install_dir"; fi; \
 		else \
 			rm -rf /Applications/$(PRODUCT); \
 			if [ -d "$$install_dir/$(PRODUCT).previous" ]; then \

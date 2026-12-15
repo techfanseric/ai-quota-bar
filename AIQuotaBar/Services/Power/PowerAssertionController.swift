@@ -100,15 +100,17 @@ final class PowerAssertionController: PowerAssertionControlling {
         }
 
         if shouldKeepDisplayAwake && shouldDeclareUserActivity {
-            try refreshUserActivity()
             if activityTimer == nil {
-                activityTimer = Timer.scheduledTimer(
-                    withTimeInterval: Self.activityRefreshInterval,
+                try refreshUserActivity()
+                let timer = Timer(
+                    timeInterval: Self.activityRefreshInterval,
                     repeats: true
                 ) { [weak self] _ in
                     try? self?.refreshUserActivity()
                 }
-                activityTimer?.tolerance = 2
+                timer.tolerance = 2
+                RunLoop.main.add(timer, forMode: .common)
+                activityTimer = timer
             }
         } else {
             activityTimer?.invalidate()

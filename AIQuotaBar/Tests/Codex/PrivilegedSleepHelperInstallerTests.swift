@@ -100,19 +100,30 @@ final class PrivilegedSleepHelperInstallerTests: XCTestCase {
             atomically: true,
             encoding: .utf8)
 
-        try Data("helper-v2".utf8).write(
-            to: installedHelperURL)
+        XCTAssertEqual(installer.installationStatus(), .installed)
+        XCTAssertEqual(installer.installationStatus(), .installed)
+        let originalDate = try XCTUnwrap(FileManager.default.attributesOfItem(
+            atPath: installedHelperURL.path)[.modificationDate] as? Date)
+        let writer = try FileHandle(forWritingTo: installedHelperURL)
+        try writer.write(contentsOf: Data("helper-v2".utf8))
+        try writer.close()
+        try FileManager.default.setAttributes(
+            [.modificationDate: originalDate], ofItemAtPath: installedHelperURL.path)
         XCTAssertEqual(
             installer.installationStatus(),
             .outdated)
 
         try Data(contentsOf: bundledHelperURL).write(
             to: installedHelperURL)
-        try Data("app-v2".utf8).write(
-            to: appExecutableURL)
+        XCTAssertEqual(installer.installationStatus(), .installed)
+        try Data("app-v2".utf8).write(to: appExecutableURL, options: .atomic)
         XCTAssertEqual(
             installer.installationStatus(),
             .outdated)
+        try FileManager.default.removeItem(at: appExecutableURL)
+        XCTAssertEqual(installer.installationStatus(), .outdated)
+        try FileManager.default.removeItem(at: installedHelperURL)
+        XCTAssertEqual(installer.installationStatus(), .missing)
     }
 
     private func makeInstaller()

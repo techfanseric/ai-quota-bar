@@ -1,6 +1,30 @@
 import Foundation
 import Darwin
 
+struct ActivityFileStamp: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+
+    init(_ value: stat) {
+        device = value.st_dev
+        inode = value.st_ino
+        modifiedSeconds = value.st_mtimespec.tv_sec
+        modifiedNanoseconds = value.st_mtimespec.tv_nsec
+        changedSeconds = value.st_ctimespec.tv_sec
+        changedNanoseconds = value.st_ctimespec.tv_nsec
+    }
+
+    static func read(_ path: String) -> Self? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return Self(info)
+    }
+}
+
 /// Cache directory membership, never child contents or modification dates.
 /// A transcript can change in place without touching its parent directory.
 /// Callers serialize access along with their detector state.
@@ -12,25 +36,7 @@ final class ActivityDirectoryCache {
         let isDirectory: Bool
     }
 
-    private struct Stamp: Equatable {
-        let device: dev_t
-        let inode: ino_t
-        let modifiedSeconds: Int
-        let modifiedNanoseconds: Int
-        let changedSeconds: Int
-        let changedNanoseconds: Int
-
-        init(_ value: stat) {
-            device = value.st_dev
-            inode = value.st_ino
-            modifiedSeconds = value.st_mtimespec.tv_sec
-            modifiedNanoseconds = value.st_mtimespec.tv_nsec
-            changedSeconds = value.st_ctimespec.tv_sec
-            changedNanoseconds = value.st_ctimespec.tv_nsec
-        }
-    }
-
-    private var cached: [String: (stamp: Stamp, entries: [Entry])] = [:]
+    private var cached: [String: (stamp: ActivityFileStamp, entries: [Entry])] = [:]
 
     func entries(at directory: URL) -> [Entry] {
         entries(atPath: directory.path)
@@ -42,7 +48,7 @@ final class ActivityDirectoryCache {
             cached.removeValue(forKey: path)
             return []
         }
-        let stamp = Stamp(info)
+        let stamp = ActivityFileStamp(info)
         if let existing = cached[path], existing.stamp == stamp {
             return existing.entries
         }

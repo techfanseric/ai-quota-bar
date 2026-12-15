@@ -8,19 +8,22 @@ struct CodexAccountSwitchPopoverView: View {
     @Bindable var store: CodexAuthAccountStore
     let isCollapsed: Bool
     let onToggleCollapse: () -> Void
+    var language: AppLanguage = .current
 
     @State private var renamingLabel: String?
     @State private var renameText = ""
     @State private var deleteCandidate: CodexStashedAccount?
-
-    private var language: AppLanguage { .current }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             if !isCollapsed {
                 Divider()
-                content
+                if store.isMagpieAccountSwitchingManaged {
+                    magpieContent
+                } else {
+                    content
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -43,14 +46,22 @@ struct CodexAccountSwitchPopoverView: View {
 
                     Text(language.codexAccountsSectionTitle())
                         .font(.system(size: 13, weight: .semibold))
+
+                    if store.isMagpieAccountSwitchingManaged {
+                        Spacer(minLength: 4)
+                        Text(language.codexAccountsMagpieSummary(store.rememberedAccountCount))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            Spacer(minLength: 8)
-
-            if !isCollapsed {
+            if !store.isMagpieAccountSwitchingManaged {
+                Spacer(minLength: 8)
+            }
+            if !isCollapsed && !store.isMagpieAccountSwitchingManaged {
                 Button {
                     store.refresh()
                 } label: {
@@ -68,6 +79,23 @@ struct CodexAccountSwitchPopoverView: View {
     }
 
     // MARK: - 内容
+
+    private var magpieContent: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let accounts = store.rememberedAccounts {
+                    CodexRememberedAccountList(accounts: accounts, language: language, masked: masksMenuAccounts)
+                }
+                Text(language.codexAccountsMagpieManagementTitle())
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
     private var content: some View {
         ScrollView(.vertical) {
@@ -497,5 +525,37 @@ struct CodexAccountSwitchPopoverView: View {
     private func commitRename(_ stash: CodexStashedAccount) {
         store.renameStashedAccount(stash.label, to: renameText)
         renamingLabel = nil
+    }
+}
+
+struct CodexRememberedAccountList: View {
+    let accounts: [CodexRememberedAccount]
+    let language: AppLanguage
+    let masked: Bool
+
+    var body: some View {
+        let counts = Dictionary(grouping: accounts, by: { displayName($0).lowercased() })
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(accounts) { account in
+                let name = displayName(account)
+                let duplicate = (counts[name.lowercased()]?.count ?? 0) > 1
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: "person.crop.circle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(verbatim: duplicate ? "\(name) · \(account.shortID)" : name)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func displayName(_ account: CodexRememberedAccount) -> String {
+        if let name = account.email ?? account.label {
+            return MenuAccountPrivacy.display(name, masked: masked)
+        }
+        return language.codexAccountsUnnamed(account.shortID)
     }
 }

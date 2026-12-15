@@ -256,8 +256,10 @@ enum MenuBarCompactSnapshotSelector {
         let active = supported.filter {
             activeProviders.contains($0.provider)
         }
+        // Keep the Codex strip together without dropping a lower idle Kimi quota.
+        let multipleAccounts = snapshots.filter { $0.provider == .codex && $0.accountKey != nil }.count > 1
         let persistent = snapshots.filter {
-            $0.provider == .miniMax || $0.provider == .glm
+            $0.provider == .miniMax || $0.provider == .glm || (multipleAccounts && $0.provider == .codex)
         }
         if !active.isEmpty {
             return snapshots.filter { active.contains($0) || persistent.contains($0) }
@@ -421,7 +423,7 @@ struct MenuBarSnapshot: Equatable {
     let state: MenuBarSnapshotState
     let isLowQuota: Bool
     var tooltip: String
-    /// 账号（小写邮箱）。Codex 有多个账号同时在用时，同一个 provider
+    /// 账号（小写邮箱）。Magpie 报告多个 Codex 账号时，同一个 provider
     /// 会有多个快照，靠它区分。
     ///
     /// nil = 这个快照不绑定具体账号（其它三个供应商，或 Codex 的池行）。
@@ -431,6 +433,14 @@ struct MenuBarSnapshot: Equatable {
     /// 画在环上，让用户一眼看到哪个是当前活跃的账号 —— 多个 C 环的字母
     /// 是一样的，光靠位置区分不够。
     var isAccountActive: Bool = false
+    /// nil means there is no reliable preference. Equal candidates stay bright.
+    var isPredictedAccount: Bool?
+    /// Nil inherits provider-level activity for ordinary single-provider rings.
+    var accountRequestCount: Int?
+
+    func waveActivity(_ providerCounts: [UsageProvider: Int]) -> Int {
+        accountRequestCount ?? providerCounts[provider] ?? 0
+    }
     /// 仅 `.placeholder` 状态使用：已启用的供应商数量（计数徽标开关用）。
     var placeholderProviderCount: Int? = nil
 

@@ -1302,6 +1302,36 @@ test("quota errors move into the scrolling status ticker as red text", async () 
   assert.match(statusTickerSource, /\.\.\.state\.protectionStatusItems/);
 });
 
+test("the status ticker hides closed-lid controls and the sleep helper on desktops", async () => {
+  const script = await readText("app.js");
+  const render = namedFunction(script, "renderProtection");
+  const labelsFor = Function("protection", `
+    const state = {};
+    const noop = () => {};
+    const hasChanged = () => true;
+    const normalizedActivitySummary = () => ({ state: "idle", activeTaskCount: 0 });
+    const t = (key) => key;
+    const renderTaskTelemetryMarquee = noop;
+    const renderActivityTelemetry = noop;
+    const activityDetailLines = noop;
+    const updateTaskState = noop;
+    const configureTaskRain = noop;
+    const settingStateText = noop;
+    const statusWithAction = noop;
+    const statusClass = noop;
+    const updateDashboardStatusTicker = noop;
+    (${render})(protection);
+    return state.protectionStatusItems.map(([label]) => label);
+  `);
+
+  const desktop = labelsFor({ closedLidStatus: "unsupported" });
+  const laptop = labelsFor({ closedLidStatus: "disabled" });
+  assert.deepEqual(laptop, [...desktop.slice(0, -1), "closedLid", "activityHook", "sleepHelper"]);
+  assert.ok(desktop.includes("protectionMaster"));
+  assert.ok(desktop.includes("displayAwake"));
+  assert.equal(desktop.at(-1), "activityHook");
+});
+
 test("recent route switches compress only Unicode-safe meaningful repeated prefixes", async () => {
   const script = await readText("app.js");
   const compressedRouteTarget = namedFunction(script, "compressedRouteTarget");

@@ -625,10 +625,8 @@ struct ModelUsageData: Codable, Identifiable {
             // 不足24小时，显示完整周期
             let startDay = formattedDay(start)
             let endDay = formattedDay(end)
-            let timeFormatter = formatter
-            timeFormatter.dateFormat = "HH:mm"
-            let startStr = timeFormatter.string(from: start)
-            let endStr = timeFormatter.string(from: end)
+            let startStr = Self.timeFormatter.string(from: start)
+            let endStr = Self.timeFormatter.string(from: end)
 
             // 如果起止月日相同，省略截止时间的月日
             if startDay == endDay {
@@ -642,7 +640,6 @@ struct ModelUsageData: Codable, Identifiable {
     }
 
     private func codexResetTimeText(_ end: Date) -> String {
-        let formatter = formatter
         let loweredName = modelName.lowercased()
         let remaining = end.timeIntervalSince(Date())
 
@@ -650,18 +647,20 @@ struct ModelUsageData: Codable, Identifiable {
             loweredName.contains("short") ||
             loweredName.contains("hour") ||
             remaining < 86_400 {
-            formatter.dateFormat = "HH:mm"
-            return formatter.string(from: end)
+            return Self.timeFormatter.string(from: end)
         }
 
-        formatter.dateFormat = "MM/dd"
-        return formatter.string(from: end)
+        return Self.dayFormatter.string(from: end)
     }
 
-    private var formatter: DateFormatter {
+    private static let timeFormatter = makeFormatter("HH:mm")
+    private static let dayFormatter = makeFormatter("MM/dd")
+
+    private static func makeFormatter(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
         return formatter
     }
 
@@ -679,15 +678,11 @@ struct ModelUsageData: Codable, Identifiable {
             return "Tomorrow"
         }
 
-        let formatter = formatter
-        formatter.dateFormat = "MM/dd"
-        return formatter.string(from: date)
+        return Self.dayFormatter.string(from: date)
     }
 
     private func formattedDateTime(_ date: Date) -> String {
-        let formatter = formatter
-        formatter.dateFormat = "HH:mm"
-        let timeText = formatter.string(from: date)
+        let timeText = Self.timeFormatter.string(from: date)
         return "\(formattedDay(date)) \(timeText)"
     }
 }
@@ -989,7 +984,7 @@ extension ModelUsageData {
     /// 覆盖 CodexPlanFormatting 输出的常见形态：Pro / ProLite / Pro 20x / Pro 5x / Plus / Team / Enterprise。
     private static func looksLikeCodexPlanName(_ part: String) -> Bool {
         let lower = part.lowercased()
-        if lower == "pro" || lower == "prolite" || lower == "plus"
+        if lower == "free" || lower == "pro" || lower == "prolite" || lower == "plus"
             || lower == "team" || lower == "enterprise" {
             return true
         }

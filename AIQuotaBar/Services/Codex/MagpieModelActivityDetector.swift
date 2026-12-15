@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import TOMLDecoder
 
 struct MagpieModelActivitySnapshot: Equatable, Sendable {
     struct Request: Equatable, Sendable {
@@ -23,6 +25,7 @@ struct MagpieModelActivitySnapshot: Equatable, Sendable {
     /// 空键 `codex` 是 Codex **当前登录着**的那个账号 —— 它与网关共用 rest id，
     /// 不可区分是哪个邮箱，见 `MagpieAccountUsage`。
     var lanes: [String: Int] = [:]
+    var ringForecast: MagpieRingForecast?
 
     static let disabled = Self(
         isConfigured: false, isAvailable: false, providerIDs: [], requests: [])
@@ -34,7 +37,7 @@ protocol MagpieModelActivityProviding: Sendable {
 
 /// Reads only the existing local gateway used by Codex. No API key, cookie,
 /// vendor request, full prompt endpoint, or remote host is used. Decoding
-/// keeps route identity/destination only; other trace fields are discarded.
+/// keeps route identity, destination and scheduling metadata only.
 actor MagpieModelActivityDetector: MagpieModelActivityProviding {
     struct Endpoint: Equatable, Sendable {
         let url: URL
@@ -75,9 +78,19 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
                 let who: String?
                 /// "account" / "key" / "provider"。
                 let kind: String?
+                let routing: String?
+                let known: Bool?
+                let capped: Int?
+                let barred: Bool?
+                let held: Bool?
+                struct Rest: Decodable {}
+                let rest: Rest?
             }
             let id: Int64
             let done: Bool
+            let agent: String?
+            let provider: String?
+            let time: String?
             let tries: [Try]
             let order: [Seat]
         }
@@ -85,14 +98,23 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
         let routes: [Route]
         let seq: Int64?
         let pid: Int?
+
+        var latestCodexRoute: Route? {
+            routes.lazy.filter { $0.provider == "codex" && $0.agent == "codex" }
+                .max { $0.id < $1.id }
+        }
     }
 
     private let configURL: URL
+    private var configReader = ConfigurationReader(selectedOnly: false)
     private let session: URLSession
     private let redirectGuard = NoRedirects()
     private var cachedEndpoint: URL?
     private var sequence: Int64 = 0
     private var ownerPID: Int?
+    private var forecast: MagpieRingForecast?
+    private var lastRouteID: Int64?
+    private var nextIdleRead = Date.distantPast
     private var liveRoutes: [Int64: Trace.Route] = [:]
 
     init(configURL: URL? = nil, session: URLSession? = nil) {
@@ -113,45 +135,88 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
         }
     }
 
-    /// A deliberately narrow reader for standard model_providers sections.
-    /// Unsupported TOML syntax disables discovery, never guesses a host.
-    static func endpoint(in config: String) -> Endpoint? {
-        var section: String?
-        var urls: [URL: Set<String>] = [:]
-        var namedProviders: Set<String> = ["magpie"]
-        for raw in config.split(separator: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("[") {
-                section = nil
-                if line.hasSuffix("]"), line.hasPrefix("[model_providers.") {
-                    let value = String(line.dropFirst("[model_providers.".count).dropLast())
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                    if !value.isEmpty, !value.contains(".") { section = value.lowercased() }
-                }
-            }
-            guard let owner = section,
-                  let equals = line.firstIndex(of: "=") else { continue }
-            let field = line[..<equals].trimmingCharacters(in: .whitespaces)
-            let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
-            guard let quote = value.first, quote == "\"" || quote == "'",
-                  let end = value.dropFirst().firstIndex(of: quote) else { continue }
-            let literal = String(value[value.index(after: value.startIndex)..<end])
-            if field == "name", literal.lowercased() == "magpie" { namedProviders.insert(owner) }
-            guard field == "base_url", let url = loopbackRoot(literal) else { continue }
-            urls[url, default: []].insert(owner)
+    private struct GatewayConfiguration: Decodable {
+        struct Provider: Decodable {
+            var name: String?
+            var base_url: String?
+            var wire_api: String?
         }
-        // Do not merge different local gateways' request namespaces.
-        let gateways = urls.filter { !$0.value.isDisjoint(with: namedProviders) }
-        guard gateways.count == 1, let item = gateways.first else { return nil }
-        return Endpoint(url: item.key, providerIDs: item.value)
+
+        var model_provider: String?
+        var openai_base_url: String?
+        var model_providers: [String: Provider]?
     }
 
-    static func loopbackRoot(_ raw: String) -> URL? {
+    /// Quota and activity readers discover the declared gateway. Account switching
+    /// additionally requires the global Codex route to select that gateway.
+    static func endpoint(in config: String, selectedOnly: Bool = false) -> Endpoint? {
+        try? decodeEndpoint(Data(config.utf8), selectedOnly: selectedOnly)
+    }
+
+    /// The activity monitor polls frequently. Retain only a content fingerprint
+    /// and the local endpoint, so unrelated config values need no storage.
+    struct ConfigurationReader {
+        let selectedOnly: Bool
+        private var fingerprint: SHA256.Digest?
+        private var cached: Endpoint?
+
+        init(selectedOnly: Bool) { self.selectedOnly = selectedOnly }
+
+        mutating func read(_ url: URL) throws -> Endpoint? {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let limit = 1 << 20
+            let data = try handle.read(upToCount: limit + 1) ?? Data()
+            guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+            let digest = SHA256.hash(data: data)
+            if digest == fingerprint { return cached }
+            // A syntactically invalid config is a known non-Magpie route.
+            // Keep I/O failures throwable so callers can retain a last-known
+            // state during a transient read race.
+            do {
+                cached = try MagpieModelActivityDetector.decodeEndpoint(data, selectedOnly: selectedOnly)
+            } catch {
+                cached = nil
+            }
+            fingerprint = digest
+            return cached
+        }
+    }
+
+    private static func decodeEndpoint(_ data: Data, selectedOnly: Bool) throws -> Endpoint? {
+        let configuration = try TOMLDecoder().decode(GatewayConfiguration.self, from: data)
+        guard let providers = configuration.model_providers else { return nil }
+        let urls = providers.compactMapValues { $0.base_url.flatMap { loopbackRoot($0) } }
+        let namedURLs = Set(providers.compactMap { id, provider -> URL? in
+            guard id.lowercased() == "magpie" || provider.name?.lowercased() == "magpie" else { return nil }
+            return urls[id]
+        })
+
+        let gateway: URL
+        if selectedOnly {
+            let selectedProvider = configuration.model_provider ?? "openai"
+            let selected = selectedProvider == "openai"
+                ? configuration.openai_base_url.flatMap { loopbackRoot($0, allowNativeCodexPath: true) }
+                : urls[selectedProvider]
+            guard let selected, namedURLs.contains(selected) else { return nil }
+            gateway = selected
+        } else {
+            // Do not merge different local gateways' request namespaces.
+            guard namedURLs.count == 1, let url = namedURLs.first else { return nil }
+            gateway = url
+        }
+        let ids = Set(urls.compactMap { $0.value == gateway ? $0.key.lowercased() : nil })
+        return Endpoint(url: gateway, providerIDs: ids)
+    }
+
+    static func loopbackRoot(_ raw: String, allowNativeCodexPath: Bool = false) -> URL? {
         guard var parts = URLComponents(string: raw),
               parts.scheme == "http" || parts.scheme == "https",
               ["127.0.0.1", "localhost", "[::1]", "::1"].contains(parts.host?.lowercased() ?? ""),
               parts.user == nil, parts.password == nil, parts.query == nil,
-              parts.fragment == nil, ["", "/", "/v1", "/v1/"].contains(parts.path)
+              parts.fragment == nil,
+              ["", "/", "/v1", "/v1/"].contains(parts.path)
+                || (allowNativeCodexPath && ["/backend-api/codex", "/backend-api/codex/"].contains(parts.path))
         else { return nil }
         if parts.host?.lowercased() == "localhost" { parts.host = "127.0.0.1" }
         parts.path = ""
@@ -159,9 +224,7 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
     }
 
     func snapshot() async -> MagpieModelActivitySnapshot {
-        guard let data = try? Data(contentsOf: configURL), data.count <= 1_048_576,
-              let text = String(data: data, encoding: .utf8),
-              let endpoint = Self.endpoint(in: text) else {
+        guard let endpoint = try? configReader.read(configURL) else {
             resetRoutes()
             cachedEndpoint = nil
             return .disabled
@@ -173,33 +236,56 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
             cachedEndpoint = endpoint.url
         }
         do {
-            let active = try await read(endpoint.url, path: "v1/magpie/concurrency", limit: 1 << 20)
-            let concurrency = try JSONDecoder().decode(Concurrency.self, from: active)
+            let concurrencyData = try await read(endpoint.url, path: "v1/magpie/concurrency", limit: 1 << 20)
+            let concurrency = try JSONDecoder().decode(Concurrency.self, from: concurrencyData)
             guard concurrency.object == "concurrency" else { throw ReadError.invalid }
             // 车道属于 concurrency，不属于 trace。即使没有可归属到 trace
             // seat 的请求，也必须保留它：网关自己的按账号 busy 计数正是
             // trace 尚未落座时最可靠的账号级证据。
             out.lanes = Self.lanes(from: concurrency)
-            if !concurrency.active.contains(where: { Self.isCodex($0.agent) && $0.phase == "upstream" }) {
-                resetRoutes()
+            let active = concurrency.active.contains { Self.isCodex($0.agent) && $0.phase == "upstream" }
+            // Seed the forecast even when opening the app between requests. Keep
+            // idle reads incremental and independent of live activity detection.
+            if let forecast, !forecast.isFresh(at: Date()) { self.forecast = nil }
+            if !active && Date() < nextIdleRead {
+                out.ringForecast = forecast
                 out.isAvailable = true
                 return out
             }
-            let data = try await read(endpoint.url, path: "v1/magpie/trace", limit: 8 << 20, after: sequence)
-            let trace = try JSONDecoder().decode(Trace.self, from: data)
-            guard trace.object == "trace" else { throw ReadError.invalid }
+            let trace: Trace
+            do {
+                let data = try await read(endpoint.url, path: "v1/magpie/trace", limit: 8 << 20, after: sequence)
+                trace = try JSONDecoder().decode(Trace.self, from: data)
+                guard trace.object == "trace" else { throw ReadError.invalid }
+            } catch {
+                resetRoutes()
+                nextIdleRead = Date().addingTimeInterval(60)
+                out.isAvailable = !active
+                return out
+            }
+            nextIdleRead = Date().addingTimeInterval(60)
             if let previous = ownerPID, let pid = trace.pid, previous != pid {
                 resetRoutes()
                 return out // next read asks the new owner for a full snapshot
             }
-            if let seq = trace.seq, seq < sequence { liveRoutes.removeAll() }
+            if let seq = trace.seq, seq < sequence { resetRoutes(); return out }
             ownerPID = trace.pid
+            if let latest = trace.latestCodexRoute, latest.id >= (lastRouteID ?? 0) {
+                lastRouteID = latest.id
+                let candidate = MagpieRingForecast(route: latest)
+                forecast = candidate?.isFresh(at: Date()) == true ? candidate : nil
+            }
+            out.ringForecast = forecast
             for route in trace.routes {
                 if route.done { liveRoutes.removeValue(forKey: route.id) }
                 else { liveRoutes[route.id] = route }
             }
-            let activeIDs = Set(concurrency.active.compactMap(\.route))
-            liveRoutes = liveRoutes.filter { activeIDs.contains($0.key) }
+            // A route can arrive between concurrency and trace. Retain it until
+            // completion so the next incremental read can match it to its request.
+            if liveRoutes.count > 256 {
+                let ids = Set(concurrency.active.compactMap(\.route))
+                liveRoutes = liveRoutes.filter { ids.contains($0.key) }
+            }
             sequence = trace.seq ?? 0
             out.requests = Self.requests(active: concurrency, routes: liveRoutes)
             out.isAvailable = true
@@ -209,6 +295,9 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
 
     private func resetRoutes() {
         sequence = 0
+        nextIdleRead = .distantPast
+        lastRouteID = nil
+        forecast = nil
         ownerPID = nil
         liveRoutes.removeAll()
     }
@@ -234,7 +323,8 @@ actor MagpieModelActivityDetector: MagpieModelActivityProviding {
             isAvailable: true,
             providerIDs: [],
             requests: requests(active: active, routes: routes),
-            lanes: lanes(from: active))
+            lanes: lanes(from: active),
+            ringForecast: state.latestCodexRoute.flatMap(MagpieRingForecast.init(route:)))
     }
 
     /// 网关自己的车道记账：每个账号/Key 此刻在流转的请求数。

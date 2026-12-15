@@ -17,6 +17,7 @@ let package = Package(
         )
     ],
     dependencies: [
+        .package(url: "https://github.com/dduan/TOMLDecoder", exact: "0.4.5"),
         .package(path: FileManager.default.fileExists(atPath: ".dependencies/codexbar/Package.swift")
             ? ".dependencies/codexbar" : "../codexbar")
     ],
@@ -28,6 +29,7 @@ let package = Package(
             name: "AIQuotaBar",
             dependencies: [
                 .product(name: "CodexBarCore", package: "codexbar"),
+                .product(name: "TOMLDecoder", package: "TOMLDecoder"),
                 "AIQuotaBarSleepShared",
                 "CodexLocalUsageCore"
             ],

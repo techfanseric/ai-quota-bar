@@ -1,5 +1,7 @@
 # Magpie 圆环调度调研 · 2026-11-17
 
+> 本文记录当时的设计。当前待发布的 macOS 版采用[多账号常驻与首选预测](../releases/unreleased-magpie-ring-forecast.zh-CN.md)，左键菜单[记住手动展开与收起的选择](../releases/unreleased-left-menu-activity.zh-CN.md)。
+
 调研目标：让 Codex 的菜单栏圆环"更智能"——不再是一个静态聚合值，而是
 跟随**真正在用的那个账号**。前半部分记录调研事实与当时方案，文末
 「最终实现」记录已落地行为；中间的候选方案不是最终产品说明。

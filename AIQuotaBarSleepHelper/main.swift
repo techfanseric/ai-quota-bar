@@ -49,9 +49,9 @@ private final class ClosedLidLeaseService {
     private init() {
         queue.sync {
             restoreInterruptedChangeIfNeeded()
-            startExpiryTimer()
+            if ClamshellHardware.isSupported { startExpiryTimer() }
         }
-        startPowerSourceMonitoring()
+        if ClamshellHardware.isSupported { startPowerSourceMonitoring() }
     }
 
     func acquire(
@@ -461,11 +461,10 @@ private final class SleepHelperListenerDelegate: NSObject, NSXPCListenerDelegate
     }
 }
 
-// Eagerly initialize the lease service on the main thread so its startup
-// self-heal, expiry timer, and power-source monitoring are all live even
-// before the first client connects (the power-source run-loop source must
-// be attached to this main run loop).
+// Recover any persisted sleep setting before deciding whether to accept leases.
+// On portables the power-source monitor attaches to this main run loop.
 _ = ClosedLidLeaseService.shared
+if !ClamshellHardware.isSupported { exit(EXIT_SUCCESS) }
 
 private let delegate = SleepHelperListenerDelegate()
 private let listener = NSXPCListener(

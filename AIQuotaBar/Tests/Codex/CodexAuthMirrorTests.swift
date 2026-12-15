@@ -85,6 +85,75 @@ final class CodexAuthMirrorTests: XCTestCase {
 
     // MARK: - 目录
 
+    func testInventoryCountsOnlyRegularFilesNamedForAccountDigests() throws {
+        let fixture = try makeFixture()
+        XCTAssertEqual(fixture.mirror.rememberedAccounts(), [])
+        let digest = try Self.writeLoginFixture(
+            accountEmail: "alice@example.com", accountID: "account-a", to: fixture.authURL)
+        _ = fixture.mirror.sync(authURL: fixture.authURL, accountsDirectory: fixture.accountsDirectory)
+        let mirror = fixture.mirror.directoryURL
+        try Data().write(to: mirror.appendingPathComponent("notes.json"))
+        let directoryName = String(repeating: "a", count: 64) + ".json"
+        try FileManager.default.createDirectory(
+            at: mirror.appendingPathComponent(directoryName), withIntermediateDirectories: true)
+        let linkName = String(repeating: "b", count: 64) + ".json"
+        try FileManager.default.createSymbolicLink(
+            at: mirror.appendingPathComponent(linkName), withDestinationURL: fixture.authURL)
+        XCTAssertEqual(fixture.mirror.rememberedAccounts(), [
+            CodexRememberedAccount(id: digest, email: "alice@example.com", label: nil)
+        ])
+    }
+
+    func testRememberedNamesSurviveRestartAndTrackChangesWithoutChangingTheCount() throws {
+        let fixture = try makeFixture()
+        let alice = try Self.writeLoginFixture(
+            accountEmail: "alice@example.com", accountID: "account-a", to: fixture.authURL)
+        let pool = fixture.accountsDirectory.appendingPathComponent("work.json")
+        let bob = try Self.writeLoginFixture(
+            accountEmail: "bob@example.com", accountID: "account-b", to: pool)
+        let duplicate = fixture.accountsDirectory.appendingPathComponent("duplicate.json")
+        try FileManager.default.copyItem(at: fixture.authURL, to: duplicate)
+        fixture.mirror.sync(authURL: fixture.authURL, accountsDirectory: fixture.accountsDirectory)
+        try FileManager.default.removeItem(at: pool)
+
+        let restarted = CodexAuthMirror(directory: fixture.mirror.directoryURL)
+        let store = try makeStore(codexHome: fixture.root, mirror: restarted)
+        store.refresh()
+        XCTAssertEqual(store.rememberedAccounts, [
+            CodexRememberedAccount(id: alice, email: "alice@example.com", label: "duplicate"),
+            CodexRememberedAccount(id: bob, email: "bob@example.com", label: nil),
+        ])
+        try Self.writeLoginFixture(accountEmail: "new-bob@example.com", accountID: "account-b",
+                                   to: fixture.authURL)
+        store.refresh()
+        XCTAssertEqual(store.rememberedAccounts?.map(\.email), ["alice@example.com", "new-bob@example.com"])
+        XCTAssertEqual(store.rememberedAccountCount, 2)
+
+        try FileManager.default.removeItem(at: restarted.mirrorURL(for: alice))
+        try FileManager.default.removeItem(at: duplicate)
+        store.refresh()
+        XCTAssertEqual(store.rememberedAccounts?.map(\.id), [bob])
+        XCTAssertEqual(store.rememberedAccountCount, 1)
+    }
+
+    func testPoolLabelAndShortFingerprintIdentifyAccountsWithoutAnEmail() throws {
+        let fixture = try makeFixture()
+        let pool = fixture.accountsDirectory.appendingPathComponent("Personal.json")
+        let data = try JSONSerialization.data(withJSONObject: ["tokens": ["account_id": "no-email"]])
+        try data.write(to: pool)
+        let store = try makeStore(codexHome: fixture.root, mirror: fixture.mirror)
+        store.refresh()
+        let account = try XCTUnwrap(store.rememberedAccounts?.first)
+        XCTAssertNil(account.email)
+        XCTAssertEqual(account.label, "Personal")
+        XCTAssertEqual(account.shortID, String(usageDigest("codex-account|no-email").suffix(8)))
+        try FileManager.default.removeItem(at: pool)
+        store.refresh()
+        XCTAssertEqual(store.rememberedAccounts, [
+            CodexRememberedAccount(id: account.id, email: nil, label: nil)
+        ])
+    }
+
     func testMirrorDirectoryIsNotCreatedBeforeFirstWrite() throws {
         let fixture = try makeFixture()
         XCTAssertFalse(

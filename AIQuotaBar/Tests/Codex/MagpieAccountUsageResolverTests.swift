@@ -43,6 +43,23 @@ final class MagpieAccountUsageResolverTests: XCTestCase {
         XCTAssertEqual(usage.busyCounts["a@example.com"], 1)
     }
 
+    func testAccountTaskCountsDeduplicateSessionsAndChildrenWithoutGuessingMissingSessions() {
+        let usage = MagpieAccountUsageResolver.resolve(snapshot(
+            requests: [
+                .init(id: 1, provider: .codex, model: "gpt-5", sessionID: "a", accountKey: "work"),
+                .init(id: 2, provider: .codex, model: "gpt-5", sessionID: "a", accountKey: "work"),
+                .init(id: 3, provider: .codex, model: "gpt-5", sessionID: "child", accountKey: "work"),
+                .init(id: 4, provider: .codex, model: "gpt-5", sessionID: "b", accountKey: "work"),
+                .init(id: 5, provider: .codex, model: "gpt-5", sessionID: "b", accountKey: "other"),
+                .init(id: 6, provider: .codex, model: "gpt-5", sessionID: " ", accountKey: "other"),
+                .init(id: 7, provider: .codex, model: "gpt-5", sessionID: "c", accountKey: "extra")
+            ],
+            lanes: ["codex@work": 4, "codex@extra": 2, "codex@lane": 1]),
+            rootBySession: ["child": "a"])
+        XCTAssertEqual(usage.taskCounts, ["work": 2])
+        XCTAssertEqual(usage.busyCounts, ["work": 4, "other": 2, "extra": 2, "lane": 1])
+    }
+
     func testEqualBusyCountsKeepAStableOrder() {
         // 顺序稳定是硬要求：环的位置是用户区分多个 C 环的唯一线索之一，
         // 它不能在负载波动时左右跳。

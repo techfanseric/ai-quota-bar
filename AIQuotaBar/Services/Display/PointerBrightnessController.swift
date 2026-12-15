@@ -4,16 +4,20 @@ import Observation
 
 /// NX_SYSDEFINED data1 contains a media-key code and a down/up state.
 struct BrightnessKeyPress: Equatable {
+    let code: Int
     let direction: Double
     let isDown: Bool
+    let isRepeat: Bool
 
     init?(subtype: Int, data: Int) {
         guard subtype == 8 else { return nil }
         let code = (data >> 16) & 0xffff
         let state = (data >> 8) & 0xff
         guard (code == 2 || code == 3), state == 0x0a || state == 0x0b else { return nil }
+        self.code = code
         direction = code == 2 ? 1 : -1
         isDown = state == 0x0a
+        isRepeat = (data & 1) != 0
     }
 
     func delta(fine: Bool) -> Double { direction * (fine ? 100.0 / 64 : 100.0 / 16) }
@@ -26,6 +30,39 @@ struct PointerBrightnessTarget: Equatable {
 
     static func index(at point: NSPoint, frames: [NSRect]) -> Int? {
         frames.firstIndex { $0.contains(point) }
+    }
+}
+
+struct BrightnessKeyRouting {
+    enum Route: Equatable {
+        case system
+        case suppress
+        case adjust(PointerBrightnessTarget)
+    }
+
+    private var interceptedKeys: Set<Int> = []
+
+    mutating func route(_ key: BrightnessKeyPress, target: () -> PointerBrightnessTarget?) -> Route {
+        // Control Center may already be repeating. Always let it see the release.
+        guard key.isDown else {
+            interceptedKeys.remove(key.code)
+            return .system
+        }
+
+        // A repeat can arrive after the pointer or display layout has changed.
+        // Only the initial press decides whether the app intercepts the hold.
+        if key.isRepeat {
+            guard interceptedKeys.contains(key.code) else { return .system }
+            guard let target = target() else { return .suppress }
+            return .adjust(target)
+        }
+
+        guard let target = target() else {
+            interceptedKeys.remove(key.code)
+            return .system
+        }
+        interceptedKeys.insert(key.code)
+        return .adjust(target)
     }
 }
 
@@ -215,7 +252,7 @@ final class PointerBrightnessController {
     private var servicing = false
     private var discoverySchedule = BrightnessTargetDiscoverySchedule()
     @ObservationIgnored private var displayObservers: [(NotificationCenter, NSObjectProtocol)] = []
-    private var heldKeys: Set<Int> = []
+    @ObservationIgnored private var keyRouting = BrightnessKeyRouting()
 
     init(defaults: UserDefaults = .standard, backend: PointerBrightnessBackend = PointerBrightnessBackend(),
          dim: StepAwayDimController? = nil, magicKeyboard: MagicKeyboardBrightness? = nil) {
@@ -281,6 +318,7 @@ final class PointerBrightnessController {
             return MainActor.assumeIsolated {
                 let owner = Unmanaged<PointerBrightnessController>.fromOpaque(context).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    owner.keyRouting = BrightnessKeyRouting()
                     if let tap = owner.tap { CGEvent.tapEnable(tap: tap, enable: true) }
                     return Unmanaged.passUnretained(event)
                 }
@@ -306,31 +344,40 @@ final class PointerBrightnessController {
         tap = nil
         source = nil
         listening = false
-        heldKeys.removeAll()
+        keyRouting = BrightnessKeyRouting()
     }
 
     /// Runs on the main run loop; never performs DDC I/O inside the event tap.
     private func handle(_ event: NSEvent) -> Bool {
         guard enabled, event.type == .systemDefined,
               let key = BrightnessKeyPress(subtype: Int(event.subtype.rawValue), data: event.data1) else { return false }
-        let code = (event.data1 >> 16) & 0xffff
-        if !key.isDown { return heldKeys.remove(code) != nil }
+        switch keyRouting.route(key, target: targetUnderPointer) {
+        case .system: return false
+        case .suppress: return true
+        case let .adjust(selection):
+            enqueueAdjustment(for: selection, key: key, modifiers: event.modifierFlags)
+            return true
+        }
+    }
+
+    private func targetUnderPointer() -> PointerBrightnessTarget? {
         let screens = NSScreen.screens
         guard let index = PointerBrightnessTarget.index(at: NSEvent.mouseLocation, frames: screens.map(\.frame)),
-              let id = (screens[index].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return false }
-        let selection: PointerBrightnessTarget
-        if CGDisplayIsBuiltin(id) != 0 { selection = .init(id: id, key: StepAwayPreferences.builtinKey, builtin: true) }
-        else if let target = targets.first(where: {
+              let id = (screens[index].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return nil }
+        if CGDisplayIsBuiltin(id) != 0 { return .init(id: id, key: StepAwayPreferences.builtinKey, builtin: true) }
+        guard let target = targets.first(where: {
             $0.id == id || $0.key == "ddc-\(CGDisplayVendorNumber(id))-\(CGDisplayModelNumber(id))-\(CGDisplaySerialNumber(id))"
-        }) { selection = .init(id: id, key: target.key, builtin: false) }
-        else { return false } // Preserve native behavior for unsupported displays.
-        heldKeys.insert(code)
-        let fine = event.modifierFlags.contains([.option, .shift])
+        }) else { return nil }
+        return .init(id: id, key: target.key, builtin: false)
+    }
+
+    private func enqueueAdjustment(for selection: PointerBrightnessTarget, key: BrightnessKeyPress,
+                                   modifiers: NSEvent.ModifierFlags) {
+        let fine = modifiers.contains([.option, .shift])
         let delta = key.delta(fine: fine)
         if let last = pending.last, last.0 == selection, last.1.sign == delta.sign { pending[pending.count - 1].1 += delta }
         else { pending.append((selection, delta)) }
         drain()
-        return true
     }
 
     private func drain() {

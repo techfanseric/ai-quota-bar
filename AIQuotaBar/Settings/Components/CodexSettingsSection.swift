@@ -17,7 +17,10 @@ struct CodexSettingsSection: View {
     /// 关注区要显示每个被关注邮箱的真实状态（有没有团队通道、云端有没有数据），
     /// 所以需要 viewModel，而不是只靠 store 里的名单。
     let viewModel: UsageViewModel
+    private let switchStore = CodexAuthAccountStore.shared
     @State private var showingAddAlert: Bool = false
+    @State private var showsRememberedAccounts = false
+    @AppStorage(MenuAccountPrivacy.storageKey) private var masksMenuAccounts = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -35,36 +38,60 @@ struct CodexSettingsSection: View {
                 onSourceModeChange(newMode)
             }
 
-            PreferencePickerRow(
-                title: language.codexAccountSwitchExitModeLabel(),
-                subtitle: nil,
-                selection: Binding(
-                    get: { CodexAuthAccountStore.shared.exitMode },
-                    set: { CodexAuthAccountStore.shared.exitMode = $0 }),
-                maxWidth: 200
-            ) {
-                ForEach(CodexAccountSwitchExitMode.allCases, id: \.self) { mode in
-                    Text(language.codexAccountSwitchExitModeDisplayName(mode))
-                        .tag(mode)
+            if switchStore.isMagpieAccountSwitchingManaged {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(language.codexAccountsMagpieManagementTitle())
+                        .font(.subheadline.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    let summary = Text(language.codexAccountsRememberedCount(switchStore.rememberedAccountCount))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let remembered = switchStore.rememberedAccounts, !remembered.isEmpty {
+                        DisclosureGroup(isExpanded: $showsRememberedAccounts) {
+                            CodexRememberedAccountList(
+                                accounts: remembered, language: language, masked: masksMenuAccounts)
+                                .padding(.top, 4)
+                        } label: {
+                            summary
+                        }
+                    } else {
+                        summary
+                    }
+                }
+            } else {
+                PreferencePickerRow(
+                    title: language.codexAccountSwitchExitModeLabel(),
+                    subtitle: nil,
+                    selection: Binding(
+                        get: { switchStore.exitMode },
+                        set: { switchStore.exitMode = $0 }),
+                    maxWidth: 200
+                ) {
+                    ForEach(CodexAccountSwitchExitMode.allCases, id: \.self) { mode in
+                        Text(language.codexAccountSwitchExitModeDisplayName(mode))
+                            .tag(mode)
+                    }
+                }
+
+                Text(language.codexAccountSwitchExitModeHelp())
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(language.codexAccountsHelpText())
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if accounts.isEmpty {
+                    Text(language.codexAccountEmptyStateText())
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+                        .padding(.vertical, 4)
                 }
             }
 
-            Text(language.codexAccountSwitchExitModeHelp())
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text(language.codexAccountsHelpText())
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if accounts.isEmpty {
-                Text(language.codexAccountEmptyStateText())
-                    .font(.footnote)
-                    .foregroundStyle(.tertiary)
-                    .padding(.vertical, 4)
-            } else {
+            if !accounts.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(accounts) { account in
                         CodexAccountRow(
@@ -77,7 +104,7 @@ struct CodexSettingsSection: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            if !switchStore.isMagpieAccountSwitchingManaged {
                 Button {
                     showingAddAlert = true
                 } label: {
@@ -90,8 +117,6 @@ struct CodexSettingsSection: View {
                 } message: {
                     Text(language.codexAccountEmptyStateText())
                 }
-
-                Spacer()
             }
 
             Divider()

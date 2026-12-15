@@ -38,6 +38,21 @@ final class CodexSleepProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.coordinator.activeTurnCount, 0)
     }
 
+    func testRepeatedActivityKeepsOneAssertionThroughTheTurnAndGrace() throws {
+        let fixture = try makeFixture(turnEndGracePeriod: 60)
+        fixture.coordinator.start()
+        fixture.coordinator.receive(event(.userPromptSubmit))
+        fixture.coordinator.receive(event(.postToolUse))
+        fixture.coordinator.receiveLocalSnapshot(.empty)
+        XCTAssertEqual(fixture.assertions.acquireCalls.count, 1)
+        fixture.coordinator.receive(event(.stop))
+        let callsDuringGrace = fixture.assertions.acquireCalls.count
+        fixture.coordinator.receiveLocalSnapshot(.empty)
+
+        XCTAssertTrue(fixture.assertions.isHoldingAssertions)
+        XCTAssertEqual(fixture.assertions.acquireCalls.count, callsDuringGrace)
+    }
+
     func testManualSessionLockStopsDisplayProtectionButKeepsSystemAwake() throws {
         let fixture = try makeFixture()
         fixture.coordinator.start()

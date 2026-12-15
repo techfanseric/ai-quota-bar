@@ -26,6 +26,11 @@ struct CompactStatusRenderState: Equatable {
                         == paceRasterKey(b.paceDeltaPercent, mode: rhs.pace)
                     && a.state == b.state
                     && a.isLowQuota == b.isLowQuota
+                    && a.isAccountActive == b.isAccountActive
+                    && a.isPredictedAccount == b.isPredictedAccount
+                    && (a.state != .placeholder || a.placeholderProviderCount == b.placeholderProviderCount)
+                    && MenuBarTaskEnergyMotion.waveCount(activeTaskCount: a.waveActivity(lhs.tasks))
+                        == MenuBarTaskEnergyMotion.waveCount(activeTaskCount: b.waveActivity(rhs.tasks))
                     // The inner disc is drawn from the trend when one exists, so a
                     // new sample has to invalidate the raster even though ring and
                     // pace are both unchanged. Without this the curve would freeze
@@ -34,7 +39,7 @@ struct CompactStatusRenderState: Equatable {
             }
             && lhs.connectivity == rhs.connectivity && lhs.pace == rhs.pace
             && lhs.taskWaveLayout == rhs.taskWaveLayout
-            && lhs.selfTesting == rhs.selfTesting && lhs.tasks == rhs.tasks
+            && lhs.selfTesting == rhs.selfTesting
             && lhs.padding == rhs.padding && lhs.spacing == rhs.spacing
             && lhs.appearance == rhs.appearance && lhs.scale == rhs.scale
             && lhs.height == rhs.height && lhs.reduceMotion == rhs.reduceMotion
@@ -72,9 +77,7 @@ final class StatusBarController {
     let sleepProtectionCoordinator = CodexSleepProtectionCoordinator(
         magpieActivityProvider: MagpieModelActivityDetector())
     private var statusItem: NSStatusItem?
-    /// 当前被悬停的环。多个 Codex 账号同时在用时，同一个 provider 有多个
-    /// 环，tooltip 必须跟着指针走。
-    private var hoveredRingView: StatusBarCompactRingView?
+    private var hoveredRingIndex: Int?
     private var usagePanel: MenuBarPanel?
     private var usagePanelPlacement: MenuBarPanelPlacement?
     private var isUsageMenuOpen = false
@@ -171,7 +174,6 @@ final class StatusBarController {
     private var rightHoldTimer: Timer?
     private var rightHoldTriggeredStepAway = false
     private var rightButtonMonitor: Any?
-    private var compactImageFrames: [NSImage] = []
     private var compactRenderState: CompactStatusRenderState?
     private var appearanceUpdateScheduled = false
     private let compactAnimationEpoch = ProcessInfo.processInfo.systemUptime
@@ -184,7 +186,6 @@ final class StatusBarController {
         sleepProtectionCoordinator.start()
         stepAwayDimController.recoverPendingRestore()
         viewModel.appPresenceMonitor.start()
-        viewModel.syncCollapsedProvidersWithRunningApps()
         clashConnectionViewModel.startBackgroundMonitoring()
         connectivityMonitor.start()
         updateClashWorkGating()
@@ -253,6 +254,11 @@ final class StatusBarController {
         statusItem = NSStatusBar.system.statusItem(withLength: initialStatusItemLength)
 
         if let button = statusItem?.button {
+            // Compact mode displays a raster image. The ring views are detached,
+            // so only the native button can receive pointer events.
+            button.addTrackingArea(NSTrackingArea(rect: .zero,
+                options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved],
+                owner: self, userInfo: nil))
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -313,35 +319,23 @@ final class StatusBarController {
         }
 
         observeProperties(sleepProtectionCoordinator) { coordinator in
-            _ = coordinator.activeTurnCount
-            _ = coordinator.activeTaskCounts
             _ = coordinator.ringActivityCounts
             _ = coordinator.modelActivity
             _ = coordinator.codexAccountUsage
         } onChange: { [weak self] in
             guard let self else { return }
-            // 账号归属决定 Codex 那一栏画几个环，必须先落到 view model，
-            // 再由它重建快照。
+            // 更新各账号的请求数和调度预测后再绘制。
             self.viewModel.codexAccountUsage = self.sleepProtectionCoordinator.codexAccountUsage
             self.updateStatusItem()
         }
 
-        // 指针移到另一个环上时，tooltip 立刻跟着换。菜单栏的 tooltip 是
-        // 按钮的属性，不主动刷新就会一直停在进入时的那个环。
-        statusView.onRingHoverChanged = { [weak self] ringView, isHovered in
-            guard let self else { return }
-            self.hoveredRingView = isHovered ? ringView : nil
-            self.refreshStatusItemTooltip()
-        }
-
-        // 应用启动 / 退出 → 跟随模式下的菜单栏与左键菜单显示集合。
+        // 应用启动 / 退出只影响菜单栏过滤和右键连接监控。
         observeProperties(viewModel.appPresenceMonitor) { monitor in
             _ = monitor.runningProviders
         } onChange: { [weak self] in
             guard let self else { return }
             self.viewModel.handleAppPresenceChanged()
             self.updateClashWorkGating()
-            self.updateMenuLayout()
         }
 
         observeProperties(viewModel) { viewModel in
@@ -391,6 +385,7 @@ final class StatusBarController {
         let menuView = MenuView(
             viewModel: viewModel,
             presentationSizing: menuPresentationSizing,
+            activeTaskCount: sleepProtectionCoordinator.activeTaskCount(for:),
             onOpenSettings: { [weak self] in
                 self?.dismissMenu()
                 self?.openSettings()
@@ -830,7 +825,6 @@ final class StatusBarController {
         case .detailedText:
             compactImageAnimationTask?.cancel()
             compactImageAnimationTask = nil
-            compactImageFrames.removeAll()
             compactRenderState = nil
             statusItem?.button?.image = nil
             attachStatusViewIfNeeded()
@@ -1000,29 +994,29 @@ final class StatusBarController {
             return
         }
 
-        compactImageFrames = frames
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
-        let elapsed = ProcessInfo.processInfo.systemUptime - compactAnimationEpoch
-        let initialIndex = Int(elapsed * Double(StatusBarAnimationCadence.taskWaveFramesPerSecond)) % frames.count
-        presentCompactImage(frames[initialIndex], on: button)
+        let duration = statusView.compactAnimationDuration ?? 1
+        let epoch = compactAnimationEpoch
+        func currentFrame() -> NSImage {
+            let elapsed = ProcessInfo.processInfo.systemUptime - epoch
+            let phase = elapsed.truncatingRemainder(dividingBy: duration) / duration
+            return frames[min(frames.count - 1, Int(phase * Double(frames.count)))]
+        }
+        presentCompactImage(currentFrame(), on: button)
         button.setAccessibilityLabel(statusItemTooltip)
         guard frames.count > 1 else { return }
 
         compactImageAnimationTask = Task { @MainActor [weak self, weak button] in
             while !Task.isCancelled {
-                let elapsed = ProcessInfo.processInfo.systemUptime - (self?.compactAnimationEpoch ?? 0)
-                let index = Int(elapsed * Double(StatusBarAnimationCadence.taskWaveFramesPerSecond)) % frames.count
-                if let button {
-                    self?.presentCompactImage(frames[index], on: button)
-                }
                 do {
                     try await Task.sleep(
                         nanoseconds: StatusBarAnimationCadence.continuousNanoseconds)
                 } catch {
                     return
                 }
-                guard self != nil, button != nil else { return }
+                guard let self, let button else { return }
+                self.presentCompactImage(currentFrame(), on: button)
             }
         }
     }
@@ -1035,9 +1029,18 @@ final class StatusBarController {
         dimmingTooltip(quotaTooltip)
     }
 
-    /// 指针换了环之后刷新按钮的 tooltip。
-    private func refreshStatusItemTooltip() {
-        guard let button = statusItem?.button else { return }
+    @objc(mouseEntered:) private func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    @objc(mouseExited:) private func mouseExited(with event: NSEvent) { focusRing(nil) }
+    @objc(mouseMoved:) private func mouseMoved(with event: NSEvent) {
+        guard viewModel.menuBarAppearance == .compactRing, let button = statusItem?.button else { return }
+        let x = button.convert(event.locationInWindow, from: nil).x
+        focusRing(statusView.compactRingIndex(at: x))
+    }
+
+    private func focusRing(_ index: Int?) {
+        guard index != hoveredRingIndex else { return }
+        hoveredRingIndex = index
+        guard !resetAlertActive, let button = statusItem?.button else { return }
         let tooltip = statusItemTooltip
         guard button.toolTip != tooltip else { return }
         button.toolTip = tooltip
@@ -1054,15 +1057,16 @@ final class StatusBarController {
         let displayedSnapshots = viewModel.menuBarAppearance == .compactRing
             ? displayedCompactSnapshots
             : [viewModel.menuBarSnapshot]
-        // 多个账号环并存时，tooltip 跟着指针走 —— 多个 C 环的字母一样，
-        // 整条一份 tooltip 用户分不出是哪个账号。
-        //
-        // 只在**确实有多个同 provider 的环**时启用：否则保留"悬停整条看到
-        // 全部 provider"的既有行为，不为一个新功能改掉所有人都习惯的交互。
-        if let focused = focusedRingTooltip(displayedSnapshots: displayedSnapshots) {
-            return focused
+        // Read the current snapshots even if only tooltip text changed and
+        // AppKit reused the previous raster frames.
+        let quota: String
+        if !resetAlertActive, let hoveredRingIndex,
+           displayedSnapshots.indices.contains(hoveredRingIndex),
+           displayedSnapshots.filter({ $0.provider == .codex }).count > 1 {
+            quota = displayedSnapshots[hoveredRingIndex].tooltip
+        } else {
+            quota = displayedSnapshots.map(\.tooltip).joined(separator: "\n")
         }
-        let quota = displayedSnapshots.map(\.tooltip).joined(separator: "\n")
         let activity = sleepProtectionCoordinator.modelActivity.tooltip(
             language: viewModel.appLanguage,
             providers: Set(displayedSnapshots.map(\.provider)))
@@ -1077,22 +1081,6 @@ final class StatusBarController {
             return placeholderConnectivityTooltipSuffix(base) ?? base
         }
         return viewModel.appLanguage.codexConnectivityUnavailableTooltip(base: base)
-    }
-
-    /// 指针下的那个环的 tooltip；没有可聚焦的环时返回 nil（走整条 tooltip）。
-    private func focusedRingTooltip(
-        displayedSnapshots: [MenuBarSnapshot]
-    ) -> String? {
-        guard let hoveredRingView else { return nil }
-        // 只有一个环时没有"是哪一个"的问题，保持整条 tooltip。
-        let codexRingCount = displayedSnapshots.filter { $0.provider == .codex }.count
-        guard codexRingCount > 1 else { return nil }
-        let tooltip = hoveredRingView.snapshotTooltip
-        guard !tooltip.isEmpty else { return nil }
-        let activity = sleepProtectionCoordinator.modelActivity.tooltip(
-            language: viewModel.appLanguage,
-            providers: Set(displayedSnapshots.map(\.provider)))
-        return activity.isEmpty ? tooltip : tooltip + "\n\n" + activity
     }
 
     /// 占位用连通性形态时的 tooltip 追加行。
@@ -1194,12 +1182,8 @@ final class StatusBarContentView: NSView {
             needsLayout = true
         }
     }
-    /// 某个环被悬停时回调（环自己，悬停与否）。
-    ///
-    /// 多个 C 环的字母一样，tooltip 必须能说出是哪一个环被指着 —— 这是
-    /// 整条一个 tooltip 做不到的。
-    var onRingHoverChanged: ((StatusBarCompactRingView, Bool) -> Void)? {
-        didSet { compactView.onHoverChanged = onRingHoverChanged }
+    func compactRingIndex(at x: CGFloat) -> Int? {
+        compactView.ringIndex(at: x)
     }
 
     var preferredWidth: CGFloat {
@@ -1275,7 +1259,6 @@ final class StatusBarContentView: NSView {
             horizontalPadding: horizontalPadding,
             ringSpacing: ringSpacing,
             accessibilityLabel: accessibilityLabel)
-        compactView.onHoverChanged = onRingHoverChanged
         detailedView.isHidden = true
         compactView.isHidden = false
         needsLayout = true
@@ -1294,6 +1277,7 @@ final class StatusBarContentView: NSView {
     }
 
     func suspendCompactAnimations() { compactView.suspendAnimationLoops() }
+    var compactAnimationDuration: TimeInterval? { compactView.animationDuration }
 
     func renderedCompactFrames(
         scale: CGFloat,
@@ -1319,8 +1303,11 @@ final class StatusBarCompactRingsView: NSView {
         MenuBarCompactLayoutPreferences.defaultHorizontalPadding)
     private var ringSpacing = CGFloat(
         MenuBarCompactLayoutPreferences.defaultRingSpacing)
-    /// 某个环被悬停时向外转发。
-    var onHoverChanged: ((StatusBarCompactRingView, Bool) -> Void)?
+    func ringIndex(at x: CGFloat) -> Int? {
+        guard !ringViews.isEmpty, x >= 0, x < preferredWidth else { return nil }
+        let offset = x - horizontalPadding + ringSpacing / 2
+        return min(ringViews.count - 1, max(0, Int(offset / (Self.ringWidth + ringSpacing))))
+    }
 
     var preferredWidth: CGFloat {
         let count = max(1, ringViews.count)
@@ -1351,9 +1338,6 @@ final class StatusBarCompactRingsView: NSView {
         let displayedSnapshots = snapshots.isEmpty ? [] : snapshots
         while ringViews.count < displayedSnapshots.count {
             let ringView = StatusBarCompactRingView()
-            ringView.onHoverChanged = { [weak self] view, isHovered in
-                self?.onHoverChanged?(view, isHovered)
-            }
             ringViews.append(ringView)
             addSubview(ringView)
         }
@@ -1376,7 +1360,7 @@ final class StatusBarCompactRingsView: NSView {
                 paceDisplayMode: paceDisplayMode,
                 taskWaveLayout: taskWaveLayout,
                 isSelfTesting: isSelfTesting,
-                activeTaskCount: activeTaskCounts[snapshot.provider] ?? 0,
+                activeTaskCount: snapshot.waveActivity(activeTaskCounts),
                 placeholderStyle: placeholderStyle,
                 accessibilityLabel: snapshot.tooltip)
             ringView.setHovered(isHovered)
@@ -1427,6 +1411,16 @@ final class StatusBarCompactRingsView: NSView {
         ringViews.forEach { $0.suspendAnimationLoops() }
     }
 
+    var animationDuration: TimeInterval? {
+        let hasTasks = ringViews.contains { $0.hasActiveTaskForRendering }
+        let hasSelfTest = ringViews.contains { $0.isSelfTestingForRendering }
+        let hasOffline = ringViews.contains { $0.isOfflineForRendering }
+        if hasTasks && (hasSelfTest || hasOffline) { return 9 }
+        if hasSelfTest { return 3 }
+        if hasTasks { return StatusBarAnimationCadence.taskWaveDuration }
+        return hasOffline ? 1 : nil
+    }
+
     func renderedFrames(
         scale: CGFloat,
         height: CGFloat,
@@ -1450,18 +1444,14 @@ final class StatusBarCompactRingsView: NSView {
         let usesTemplate = resetAlertBright == nil && !ringViews.contains { $0.requiresSemanticColorForRendering }
         ringViews.forEach { $0.rendersTemplateMask = usesTemplate }
         defer { ringViews.forEach { $0.rendersTemplateMask = false } }
-        let hasTasks = ringViews.contains { $0.hasActiveTaskForRendering }
-        let hasSelfTest = ringViews.contains { $0.isSelfTestingForRendering }
-        let hasOffline = ringViews.contains { $0.isOfflineForRendering }
-        let duration: Double = hasTasks && (hasSelfTest || hasOffline) ? 9
-            : hasSelfTest ? 3 : hasTasks ? StatusBarAnimationCadence.taskWaveDuration : 1
-        let animates = hasTasks || hasSelfTest || hasOffline
-        let frameCount = resetAlertBright == nil && !showsProviderInitials && animates
+        let duration = animationDuration ?? 0
+        let frameCount = resetAlertBright == nil && !showsProviderInitials && duration > 0
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? Int(duration * Double(StatusBarAnimationCadence.taskWaveFramesPerSecond)) : 1
+            ? Int((duration * Double(StatusBarAnimationCadence.framesPerSecond)).rounded()) : 1
         // Every frame carries native 1x and Retina pixels, including when the
         // primary menu bar lives on a 1x screen. Never upscale a cached 1x frame.
         let scales = Array(Set([CGFloat(1), CGFloat(2), max(1, scale)])).sorted(by: >)
+        var previousFrame: NSImage?
         let frames = (0 ..< frameCount).compactMap { frameIndex -> NSImage? in
             // Drain temporary AppKit/CoreGraphics objects per frame rather
             // than retaining an entire animation cycle's drawing temporaries.
@@ -1505,7 +1495,7 @@ final class StatusBarCompactRingsView: NSView {
                             origin: .zero,
                             size: ringFrame.size)
                         ringView.setAnimationTimeForRendering(
-                            Double(frameIndex) / Double(StatusBarAnimationCadence.taskWaveFramesPerSecond))
+                            Double(frameIndex) * duration / Double(frameCount))
                         context.cgContext.saveGState()
                         context.cgContext.translateBy(x: (ringFrame.minX * scale).rounded() / scale, y: 0)
                         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -1518,11 +1508,29 @@ final class StatusBarCompactRingsView: NSView {
                     image.addRepresentation(bitmap)
                 }
                 image.isTemplate = usesTemplate
+                // A wave can spend several frames in the ring's empty gap.
+                // Reuse identical pixels so playback skips the native status
+                // item assignment and the replica snapshots it would trigger.
+                if let previousFrame, Self.samePixels(image, previousFrame) {
+                    return previousFrame
+                }
+                previousFrame = image
                 return image
             }
         }
         ringViews.forEach { $0.suspendAnimationLoops() }
         return frames
+    }
+
+    private static func samePixels(_ lhs: NSImage, _ rhs: NSImage) -> Bool {
+        let left = lhs.representations
+        let right = rhs.representations
+        return left.count == right.count && zip(left, right).allSatisfy { a, b in
+            guard let a = a as? NSBitmapImageRep, let b = b as? NSBitmapImageRep,
+                  a.bytesPerRow == b.bytesPerRow, a.pixelsHigh == b.pixelsHigh,
+                  let ap = a.bitmapData, let bp = b.bitmapData else { return false }
+            return memcmp(ap, bp, a.bytesPerRow * a.pixelsHigh) == 0
+        }
     }
 
 #if DEBUG
@@ -1635,14 +1643,14 @@ enum StatusBarAnimationCadence {
     // Cache full-resolution frames once per state change; playback only swaps
     // images. Smooth motion must not trade away spatial resolution or contrast.
     static let selfTestNanoseconds: UInt64 = 66_000_000
-    static let taskWaveFramesPerSecond = 30
+    static let framesPerSecond = 12
     static let taskWaveDuration: TimeInterval = 1.8
     // Every tick marks the status view dirty, and AppKit answers each dirty
     // status item with a full CPU-side replicant bitmap re-render. Ambient
     // loops (task wave, offline pulse) therefore redraw at 12fps — slow orbit
     // and opacity motions stay visually smooth while cutting the render storm
     // by more than half. Short-lived self-test keeps its own faster cadence.
-    static let continuousNanoseconds: UInt64 = 83_333_333
+    static let continuousNanoseconds = UInt64(1_000_000_000 / framesPerSecond)
     static let taskWaveSegmentCount = 16
 }
 
@@ -1743,11 +1751,6 @@ final class StatusBarCompactRingView: NSView {
     private var taskEnergyTask: Task<Void, Never>?
     private var isHovered = false
     private var placeholderStyle: MenuBarPlaceholderStyle = .openAIConnectivity
-    private var hoverTrackingArea: NSTrackingArea?
-    /// 这个环自己被悬停时回调 —— 多个 C 环的字母一样，tooltip 必须能
-    /// 说出是哪一个环被指着。
-    var onHoverChanged: ((StatusBarCompactRingView, Bool) -> Void)?
-
     override var isFlipped: Bool { false }
 
     override init(frame frameRect: NSRect) {
@@ -1766,35 +1769,6 @@ final class StatusBarCompactRingView: NSView {
         guard value != isHovered else { return }
         isHovered = value
         needsDisplay = true
-    }
-
-    /// 这个环自己的 tooltip。
-    var snapshotTooltip: String { snapshot.tooltip }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTrackingArea {
-            removeTrackingArea(hoverTrackingArea)
-        }
-        // 只跟踪这个环自己的边界：整条一个 tracking area 的话，悬停哪个
-        // 环都是同一份 tooltip，多个账号环就分不出谁是谁。
-        let trackingArea = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways],
-            owner: self,
-            userInfo: nil)
-        addTrackingArea(trackingArea)
-        hoverTrackingArea = trackingArea
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        setHovered(true)
-        onHoverChanged?(self, true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        setHovered(false)
-        onHoverChanged?(self, false)
     }
 
     func setSnapshot(
@@ -1864,6 +1838,17 @@ final class StatusBarCompactRingView: NSView {
             case .placeholder: status = .unavailable
             }
         }
+        // The compact button rasterizes by calling draw directly, so view alpha
+        // would be lost. Composite the entire symbol once, including its wave.
+        let dimmed = snapshot.isPredictedAccount == false && !isOffline && !showsResetAlert && !isSelfTesting
+        let context = dimmed ? NSGraphicsContext.current?.cgContext : nil
+        context?.saveGState()
+        context?.setAlpha(snapshot.isAccountActive ? 0.68 : 0.40)
+        context?.beginTransparencyLayer(in: bounds, auxiliaryInfo: nil)
+        defer {
+            context?.endTransparencyLayer()
+            context?.restoreGState()
+        }
         let symbolRect = bounds.insetBy(dx: 1, dy: 1)
         QuotaSymbolRenderer.draw(
             in: symbolRect, initial: snapshot.providerInitial,
@@ -1932,7 +1917,7 @@ final class StatusBarCompactRingView: NSView {
     }
 
     var isSelfTestingForRendering: Bool { isSelfTesting }
-    var isOfflineForRendering: Bool { isOffline }
+    var isOfflineForRendering: Bool { isOffline && snapshot.state != .placeholder }
 
     func setAnimationTimeForRendering(_ elapsed: Double) {
         setTaskOrbitPhaseForRendering(CGFloat(elapsed / StatusBarAnimationCadence.taskWaveDuration))
@@ -2051,7 +2036,7 @@ final class StatusBarCompactRingView: NSView {
     }
 
     private func updateOfflinePulseAnimation() {
-        guard isOffline else {
+        guard isOfflineForRendering else {
             offlinePulseTask?.cancel()
             offlinePulseTask = nil
             offlinePulseOpacity = 1

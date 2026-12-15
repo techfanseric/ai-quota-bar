@@ -1,0 +1,7 @@
+# macOS left-click menu activity and expansion preferences
+
+- Public impact is limited to the macOS left-click menu and the explanation of Follow running apps. Provider headings use local task counts. Codex accounts use distinct sessions from current Magpie requests, grouped by known root. If attribution is incomplete, the account badge explicitly shows requests. Temporary gateway errors hide the live account count.
+- Manual provider and account choices are stored locally. Existing provider choices carry over. New Codex preferences retain both explicit open and explicit closed values, keyed by account identity. No new network request, credential access or upload.
+- Updated both home pages, FAQs, README platform tables and unreleased notes. The stable macOS v1.39.10 download and independent Windows v1.38.6-beta.1 download are unchanged. This is a local source change with no publication, deployment or install.
+- Confirmed tests use inert or simulated companion-app controls. Background Swift test run covered 940 tests with 933 passing, 7 opt-in integration tests skipped and no failures. Offscreen previews covered English, Chinese, account masking, light and dark appearance and long account names at the menu’s 296-point width. Checked that the active and idle menus have equal fitting heights.
+- Website checks passed locally with npm run check, npm test (147 passed), npm run build:pages and npm run check:release-site against the generated pages.

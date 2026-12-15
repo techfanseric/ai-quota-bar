@@ -1,6 +1,6 @@
+import AIQuotaBarSleepShared
 import CoreGraphics
 import Foundation
-import IOKit
 import OSLog
 
 protocol DisplayBrightnessControlling: AnyObject {
@@ -80,24 +80,8 @@ final class DisplayServicesBrightnessController: DisplayBrightnessControlling {
 /// Reads the live lid state from the IOPMrootDomain IORegistry entry, which
 /// publishes the clamshell state as a boolean property on Apple portables.
 final class IOPMClamshellLidStateProvider: LidStateProviding {
-    private static let clamshellKey = "AppleClamshellState" as CFString
-
     func isLidClosed() -> Bool {
-        let service = IOServiceGetMatchingService(
-            kIOMainPortDefault,
-            IOServiceMatching("IOPMrootDomain")
-        )
-        guard service != 0 else { return false }
-        defer { IOObjectRelease(service) }
-        guard let rawValue = IORegistryEntryCreateCFProperty(
-            service,
-            Self.clamshellKey,
-            kCFAllocatorDefault,
-            0
-        )?.takeRetainedValue() as? Bool else {
-            return false
-        }
-        return rawValue
+        ClamshellHardware.lidIsClosed() ?? false
     }
 }
 

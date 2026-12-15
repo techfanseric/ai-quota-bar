@@ -3713,10 +3713,6 @@
     );
     updateTaskState(tasks, activitySummary.state !== "idle");
     configureTaskRain();
-    const closedLidDetail =
-      protection.closedLidStatus === "lowBattery" && protection.closedLidDetail
-        ? `${protection.closedLidDetail}%`
-        : protection.closedLidDetail;
     const keepDisplayEffective =
       typeof protection.keepDisplayAwakeEffective === "boolean"
         ? protection.keepDisplayAwakeEffective
@@ -3728,8 +3724,11 @@
         ? protection.preventScreenSaverEffective
         : keepDisplayEffective && protection.preventScreenSaver;
     const hookActionRequired = protection.hookActionRequired === true;
-    const closedLidActionRequired =
-      protection.closedLidActionRequired === true;
+    const hookItem = [
+      t("activityHook"),
+      statusWithAction(protection.hookStatus, null, hookActionRequired),
+      hookActionRequired ? "warning" : statusClass(protection.hookStatus),
+    ];
     const tickerItems = [
       [
         t("protectionMaster"),
@@ -3755,37 +3754,38 @@
         ),
         preventSaverEffective ? "good" : "",
       ],
-      [
-        t("closedLid"),
-        protection.closedLidEnabled
-          ? `${t("onCompact")} · ${translatedStatus(
-              protection.closedLidStatus,
-              closedLidDetail,
-            )}`
-          : t("offCompact"),
-        statusClass(protection.closedLidStatus),
-      ],
-      [
-        t("activityHook"),
-        statusWithAction(
-          protection.hookStatus,
-          null,
-          hookActionRequired,
-        ),
-        hookActionRequired ? "warning" : statusClass(protection.hookStatus),
-      ],
-      [
-        t("sleepHelper"),
-        statusWithAction(
-          protection.closedLidStatus,
-          closedLidDetail,
-          closedLidActionRequired,
-        ),
-        closedLidActionRequired
-          ? "warning"
-          : statusClass(protection.closedLidStatus),
-      ],
     ];
+    if (protection.closedLidStatus === "unsupported") {
+      tickerItems.push(hookItem);
+    } else {
+      const closedLidDetail =
+        protection.closedLidStatus === "lowBattery" && protection.closedLidDetail
+          ? `${protection.closedLidDetail}%`
+          : protection.closedLidDetail;
+      const closedLidActionRequired = protection.closedLidActionRequired === true;
+      tickerItems.push(
+        [
+          t("closedLid"),
+          protection.closedLidEnabled
+            ? `${t("onCompact")} · ${translatedStatus(
+                protection.closedLidStatus,
+                closedLidDetail,
+              )}`
+            : t("offCompact"),
+          statusClass(protection.closedLidStatus),
+        ],
+        hookItem,
+        [
+          t("sleepHelper"),
+          statusWithAction(
+            protection.closedLidStatus,
+            closedLidDetail,
+            closedLidActionRequired,
+          ),
+          closedLidActionRequired ? "warning" : statusClass(protection.closedLidStatus),
+        ],
+      );
+    }
     state.protectionStatusItems = tickerItems;
     updateDashboardStatusTicker();
   }

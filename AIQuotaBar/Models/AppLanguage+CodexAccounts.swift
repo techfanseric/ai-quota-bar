@@ -76,6 +76,38 @@ extension AppLanguage {
         }
     }
 
+    func codexAccountsMagpieManagementTitle() -> String {
+        switch self {
+        case .english: return "Codex is configured to use Magpie. Switch accounts in Magpie."
+        case .simplifiedChinese: return "Codex 已配置 Magpie，请在 Magpie 中切换账号。"
+        }
+    }
+
+    func codexAccountsRememberedCount(_ count: Int?) -> String {
+        switch self {
+        case .english:
+            guard let count else { return "Saved account count unavailable" }
+            return count == 1 ? "1 account saved by this app" : "\(count) accounts saved by this app"
+        case .simplifiedChinese:
+            guard let count else { return "暂时无法读取已记住的账号数" }
+            return "本应用已记住 \(count) 个账号"
+        }
+    }
+
+    func codexAccountsMagpieSummary(_ count: Int?) -> String {
+        switch self {
+        case .english: return count.map { "Magpie · \($0) saved" } ?? "Magpie · Count unavailable"
+        case .simplifiedChinese: return count.map { "Magpie · 已记住 \($0) 个" } ?? "Magpie · 数量未知"
+        }
+    }
+
+    func codexAccountsUnnamed(_ shortID: String) -> String {
+        switch self {
+        case .english: return "Account \(shortID)"
+        case .simplifiedChinese: return "账号 \(shortID)"
+        }
+    }
+
     func codexAccountsCurrentBadge() -> String {
         switch self {
         case .english: return "Current"

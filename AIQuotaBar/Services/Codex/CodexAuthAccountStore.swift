@@ -88,6 +88,9 @@ final class CodexAuthAccountStore {
     private(set) var currentStatus: CodexAuthFileStatus = .unreadable
     private(set) var currentQuotaSnapshot: CodexAccountQuotaSnapshot?
     private(set) var stashedAccounts: [CodexStashedAccount] = []
+    private(set) var isMagpieAccountSwitchingManaged = false
+    private(set) var rememberedAccounts: [CodexRememberedAccount]?
+    var rememberedAccountCount: Int? { rememberedAccounts?.count }
     /// ~/.codex 根目录下用户手动改名备份的 `auth *.json` 旧文件。
     private(set) var legacyBackupFileNames: [String] = []
     private(set) var pendingRequest: CodexAccountSwitchRequest?
@@ -98,6 +101,7 @@ final class CodexAuthAccountStore {
 
     private let fileManager: FileManager
     private let codexHome: URL
+    private var gatewayConfigReader = MagpieModelActivityDetector.ConfigurationReader(selectedOnly: true)
     private let defaults: UserDefaults
     /// 凭据守护镜像：把 auth.json 与账号池里的每份凭据各留一份在 ~/.codex 之外。
     private let authMirror: CodexAuthMirror
@@ -105,6 +109,17 @@ final class CodexAuthAccountStore {
     private var expectingAnyAccount = false
     /// ~/.codex 目录监听：捕捉 rename / 原子替换。
     private var dirWatcher: DispatchSourceFileSystemObject?
+    // Root directory notifications also fire for unrelated Codex SQLite/temp files.
+    private struct WatchedEntries: Equatable {
+        let auth: ActivityFileStamp?
+        let pool: ActivityFileStamp?
+        let config: ActivityFileStamp?
+    }
+    private var watchedEntries: WatchedEntries?
+    private func readWatchedEntries() -> WatchedEntries {
+        WatchedEntries(auth: .read(authURL.path), pool: .read(accountsDirectory.path),
+                       config: .read(codexHome.appendingPathComponent("config.toml").path))
+    }
     /// auth.json 文件监听：捕捉原地写入。
     private var fileWatcher: DispatchSourceFileSystemObject?
     /// 兜底轮询：事件是快路径，轮询是保底。
@@ -230,8 +245,12 @@ final class CodexAuthAccountStore {
     /// 后台 60 秒一次，而目录事件是即时的——外部工具换走 auth.json 的那一刻，
     /// 那个账号的凭据就已经留在镜像里了。
     private func syncAuthMirror() {
+        refreshSwitchManagement()
         let result = authMirror.sync(
             authURL: authURL, accountsDirectory: accountsDirectory)
+        if let accounts = authMirror.rememberedAccounts(), accounts != rememberedAccounts {
+            rememberedAccounts = accounts
+        }
         guard case let .accountChanged(digest, previousEmail) = result else { return }
 
         // 「登录新账号」是用户自己发起的，不算外部改动。
@@ -247,6 +266,27 @@ final class CodexAuthAccountStore {
             AppLanguage.current.codexAccountsStatusExternalSwitch(
                 from: previousEmail, to: email),
             isError: false)
+    }
+
+    /// Recheck the global route before acting, including while a request is
+    /// waiting for the desktop app or CLI to exit. A stopped gateway still
+    /// owns the route while Codex is configured to use it.
+    @discardableResult
+    private func refreshSwitchManagement() -> Bool {
+        let configURL = codexHome.appendingPathComponent("config.toml")
+        let managed: Bool
+        do {
+            managed = try gatewayConfigReader.read(configURL) != nil
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            managed = false
+        } catch {
+            return isMagpieAccountSwitchingManaged
+        }
+        if isMagpieAccountSwitchingManaged != managed {
+            isMagpieAccountSwitchingManaged = managed
+        }
+        if managed, pendingRequest != nil { cancelPendingRequest() }
+        return managed
     }
 
     // MARK: - 目录监听
@@ -270,6 +310,12 @@ final class CodexAuthAccountStore {
     /// 那个账号同样来不及进镜像。
     func startAuthWatching() {
         guard dirWatcher == nil else { return }
+        defer {
+            // The mirror can already contain accounts even if CODEX_HOME is absent.
+            syncAuthMirror()
+            startFallbackPolling()
+        }
+        watchedEntries = readWatchedEntries()
         let descriptor = open(codexHome.path, O_EVTONLY)
         guard descriptor >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
@@ -279,8 +325,14 @@ final class CodexAuthAccountStore {
         source.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // auth.json 可能已经被换成新 inode，文件级监听要重新挂。
-                self.rewatchAuthFile()
+                let entries = self.readWatchedEntries()
+                guard entries != self.watchedEntries else { return }
+                if entries.auth?.inode != self.watchedEntries?.auth?.inode
+                    || entries.auth?.device != self.watchedEntries?.auth?.device
+                    || self.fileWatcher == nil {
+                    self.rewatchAuthFile()
+                }
+                self.watchedEntries = entries
                 self.scheduleMirrorSync()
             }
         }
@@ -288,9 +340,6 @@ final class CodexAuthAccountStore {
         source.resume()
         dirWatcher = source
         rewatchAuthFile()
-        // 建立基线：当前登录的账号先留一份在 ~/.codex 之外。
-        syncAuthMirror()
-        startFallbackPolling()
     }
 
     /// 盯住 auth.json 文件本身，捕捉原地写入。
@@ -391,6 +440,7 @@ final class CodexAuthAccountStore {
     // MARK: - 请求入口（UI 调用）
 
     func requestSwitch(to label: String) {
+        guard !refreshSwitchManagement() else { return }
         clearStatus()
         guard let stash = stashedAccounts.first(where: { $0.label == label }) else {
             setStatus(AppLanguage.current.codexAccountsStatusTargetMissing(label), isError: true)
@@ -409,6 +459,7 @@ final class CodexAuthAccountStore {
     }
 
     func requestLoginNewAccount() {
+        guard !refreshSwitchManagement() else { return }
         clearStatus()
         beginOrPerform(.loginNewAccount)
     }
@@ -468,6 +519,7 @@ final class CodexAuthAccountStore {
     func evaluatePendingRequest() {
         guard let request = pendingRequest else { return }
         var blockers = currentBlockers()
+        guard !refreshSwitchManagement() else { return }
         // 自动模式：应用代替用户退出桌面版（激活 + 正常终止，等同 ⌘Q）。
         // 只在首次评估时执行一次；codex CLI 始终需要用户手动退出。
         if exitMode == .automatic,
@@ -487,6 +539,7 @@ final class CodexAuthAccountStore {
     /// 执行前最后一刻再查一次运行状态，避免决定执行与改名之间的竞态。
     private func perform(_ request: CodexAccountSwitchRequest) {
         let blockers = currentBlockers()
+        guard !refreshSwitchManagement() else { return }
         guard blockers.isEmpty else {
             pendingRequest = request
             pendingBlockers = blockers
@@ -608,6 +661,7 @@ final class CodexAuthAccountStore {
     // MARK: - 备份管理
 
     func renameStashedAccount(_ label: String, to newLabel: String) {
+        guard !refreshSwitchManagement() else { return }
         clearStatus()
         let sanitized = Self.sanitizedLabel(newLabel)
         guard let sanitized, !sanitized.isEmpty else { return }
@@ -633,6 +687,7 @@ final class CodexAuthAccountStore {
     }
 
     func deleteStashedAccount(_ label: String) {
+        guard !refreshSwitchManagement() else { return }
         clearStatus()
         let url = accountsDirectory.appendingPathComponent(label + ".json")
         guard fileManager.fileExists(atPath: url.path) else { return }
@@ -656,6 +711,7 @@ final class CodexAuthAccountStore {
 
     /// 把根目录的手动备份（auth yzx.json 等）收编进账号池。
     func importLegacyBackup(_ fileName: String) {
+        guard !refreshSwitchManagement() else { return }
         clearStatus()
         let language = AppLanguage.current
         let source = codexHome.appendingPathComponent(fileName)

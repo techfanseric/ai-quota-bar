@@ -39,6 +39,7 @@ export async function adminQuotaHeads(env, teamID, limit) {
 // overflows this. Raising the window without a budget would just move the
 // problem; the budget is explicit and the caller is told when it bites.
 export const HISTORY_ROW_BUDGET = 5000;
+const SAMPLE_HEARTBEAT_MS = 30 * 60000;
 
 // Platform-admin console: raw sample history for one account, ascending, for
 // curves/cycle/hourly charts. Percent-mode uploads fold total to 100.
@@ -115,6 +116,17 @@ export async function teamQuota(request, env, url, who) {
     || typeof p.sampledAt !== 'string' || !Number.isFinite(Date.parse(p.sampledAt))
     || Date.parse(p.sampledAt)>Date.now()+300000) return json({error:'invalid_payload'},400);
   const at=new Date(p.sampledAt).toISOString(), statements=[];
+  const previous = new Map((await env.DB.prepare(`SELECT provider,account_key,model_id,sampled_at,payload
+    FROM team_quota_heads WHERE team_id=? AND device_id=?`).bind(team,who.device_id).all()).results
+    .map(row => [`${row.provider}\u0000${row.account_key}\u0000${row.model_id}`, row]));
+  const stablePayload = payload => {
+    try {
+      const value = JSON.parse(payload);
+      delete value.sampled_at;
+      return JSON.stringify(value);
+    } catch { return null; }
+  };
+  let storedModels = 0;
   for(const m of p.models) {
     if(!m || !text(m.provider) || !m.provider || !text(m.modelID) || !m.modelID || !text(m.modelName) || !m.modelName
       || !text(m.accountName ?? '')) return json({error:'invalid_model'},400);
@@ -137,16 +149,25 @@ export async function teamQuota(request, env, url, who) {
     const payload=JSON.stringify({...values,device_id:who.device_id,provider:m.provider,account_name:account,
       model_id:m.modelID,model_name:m.modelName,value_suffix:m.currentIntervalRemainingPercent!=null?'%':m.valueSuffix??null,
       detail_text:null,sampled_at:at});
+    const key = `${m.provider}\u0000${account}\u0000${m.modelID}`;
+    const old = previous.get(key);
+    const same = old && stablePayload(old.payload) === stablePayload(payload);
+    const oldAt = old ? Date.parse(old.sampled_at) : NaN;
+    const currentAt = Date.parse(at);
+    if (same && Number.isFinite(oldAt) && currentAt - oldAt < SAMPLE_HEARTBEAT_MS) continue;
     const args=[team,who.device_id,m.provider,account,m.modelID,at,payload];
     statements.push(env.DB.prepare('INSERT OR IGNORE INTO team_quota_samples VALUES(?,?,?,?,?,?,?)').bind(...args));
     statements.push(env.DB.prepare(`INSERT INTO team_quota_heads VALUES(?,?,?,?,?,?,?)
       ON CONFLICT(team_id,device_id,provider,account_key,model_id) DO UPDATE SET sampled_at=excluded.sampled_at,payload=excluded.payload
       WHERE excluded.sampled_at>team_quota_heads.sampled_at`).bind(...args));
+    storedModels++;
   }
   // Retention is server-owned, based on server time, and limited to this team.
   const cutoff=new Date(Date.now()-90*86400000).toISOString();
-  statements.push(env.DB.prepare('DELETE FROM team_quota_samples WHERE team_id=? AND sampled_at<?').bind(team,cutoff));
-  statements.push(env.DB.prepare('DELETE FROM team_quota_heads WHERE team_id=? AND sampled_at<?').bind(team,cutoff));
-  await env.DB.batch(statements);
-  return json({ok:true,inserted:p.models.length,retention_days:90});
+  if (storedModels) {
+    statements.push(env.DB.prepare('DELETE FROM team_quota_samples WHERE team_id=? AND sampled_at<?').bind(team,cutoff));
+    statements.push(env.DB.prepare('DELETE FROM team_quota_heads WHERE team_id=? AND sampled_at<?').bind(team,cutoff));
+    await env.DB.batch(statements);
+  }
+  return json({ok:true,inserted:storedModels,skipped:p.models.length-storedModels,retention_days:90});
 }

@@ -3,6 +3,28 @@ import XCTest
 
 @MainActor
 final class ClashPanelDisplayStoreTests: XCTestCase {
+    func testMagpieAccountListStartsCollapsedAndPersistsIndependently() throws {
+        let fixture = try makeFixture()
+        XCTAssertTrue(fixture.store.accountsCollapsed(magpieManaged: true))
+        XCTAssertFalse(fixture.store.accountsCollapsed(magpieManaged: false))
+        fixture.store.toggleAccounts(magpieManaged: false)
+        fixture.store.toggleAccounts(magpieManaged: true)
+        let reloaded = ClashPanelDisplayStore(defaults: fixture.defaults)
+        XCTAssertTrue(reloaded.accountsCollapsed(magpieManaged: false))
+        XCTAssertFalse(reloaded.accountsCollapsed(magpieManaged: true))
+        reloaded.toggleAccounts(magpieManaged: true)
+        XCTAssertTrue(reloaded.accountsCollapsed(magpieManaged: true))
+        XCTAssertTrue(reloaded.accountsCollapsed(magpieManaged: false))
+    }
+
+    func testExpandedMagpieListRetainsAScrollableViewportOnAShortScreen() {
+        let sections = ClashPopoverLayout.resolveSectionHeights(
+            routesCollapsed: false, connectionsCollapsed: false, accountsCollapsed: false,
+            accountsContentHeight: 390, showsRememberedAccounts: true, maximumHeight: 710)
+        XCTAssertGreaterThan(sections.accounts, ClashPopoverLayout.accountsSectionMinimumHeight)
+        XCTAssertGreaterThanOrEqual(sections.connections, ClashPopoverLayout.connectionsChromeHeight)
+    }
+
     func testTogglePersistsAndRoundTripsThroughDefaults() throws {
         let fixture = try makeFixture()
         XCTAssertTrue(fixture.store.isRoutesCollapsed)
@@ -117,6 +139,20 @@ final class ClashPanelDisplayStoreTests: XCTestCase {
                 connectionsCollapsed: false,
                 accountsCollapsed: true),
             ClashPopoverLayout.height)
+    }
+
+    func testDesktopPanelDoesNotReserveSpaceForClosedLidControls() {
+        let onLaptop = ClashPopoverLayout.panelHeight(
+            routesCollapsed: true,
+            connectionsCollapsed: true,
+            accountsCollapsed: true)
+        let onDesktop = ClashPopoverLayout.panelHeight(
+            routesCollapsed: true,
+            connectionsCollapsed: true,
+            accountsCollapsed: true,
+            showsClosedLid: false)
+
+        XCTAssertEqual(onLaptop - onDesktop, ClashPopoverLayout.closedLidRowHeight + 1)
     }
 
     func testPanelHeightCollapsesAndRestores() {

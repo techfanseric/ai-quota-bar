@@ -1,6 +1,15 @@
 import Foundation
 import CodexLocalUsageCore
 
+struct CodexRememberedAccount: Equatable, Identifiable {
+    let id: String
+    let email: String?
+    let label: String?
+
+    var shortID: String { String(id.suffix(8)) }
+    fileprivate var sortName: String { email ?? label ?? shortID }
+}
+
 /// auth.json 的守护镜像：一份独立于 ~/.codex 的凭据副本库。
 ///
 /// ## 为什么需要它
@@ -57,6 +66,13 @@ final class CodexAuthMirror {
     private var lastEmail: String?
     /// 已见过的账号指纹 → 邮箱。
     private(set) var knownEmails: [String: String] = [:]
+    private var poolLabels: [String: String] = [:]
+    private struct CachedIdentity {
+        let modifiedAt: Date
+        let size: Int
+        let email: String?
+    }
+    private var identityCache: [String: CachedIdentity] = [:]
 
     init(directory: URL? = nil, fileManager: FileManager = .default) {
         self.fileManager = fileManager
@@ -80,14 +96,52 @@ final class CodexAuthMirror {
         directory.appendingPathComponent(digest + ".json")
     }
 
-    /// 当前镜像里已保存的账号指纹。
-    func mirroredDigests() -> Set<String> {
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil, options: []) else { return [] }
-        return Set(entries.compactMap { url -> String? in
-            guard url.pathExtension == "json" else { return nil }
-            return url.deletingPathExtension().lastPathComponent
-        })
+    /// A missing directory is an empty mirror. A temporarily unreadable one
+    /// leaves the last successful inventory in the panel.
+    func rememberedAccounts() -> [CodexRememberedAccount]? {
+        let entries: [URL]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        do {
+            entries = try fileManager.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            identityCache.removeAll()
+            return []
+        } catch {
+            return nil
+        }
+        var accounts: [CodexRememberedAccount] = []
+        var nextCache: [String: CachedIdentity] = [:]
+        for url in entries where url.pathExtension == "json" {
+            let digest = url.deletingPathExtension().lastPathComponent
+            guard digest.utf8.count == 64,
+                  digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { continue }
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  let regular = values.isRegularFile else { return nil }
+            guard regular else { continue }
+            guard let modifiedAt = values.contentModificationDate, let size = values.fileSize else { return nil }
+
+            let identity: CachedIdentity?
+            if let previous = identityCache[digest], previous.modifiedAt == modifiedAt, previous.size == size {
+                identity = previous
+            } else if case let .chatgptLogin(login) = CodexAuthFileReader.read(at: url), login.accountDigest == digest {
+                // At launch this also identifies accounts that now exist only in the mirror.
+                // The cache holds only the display email and file metadata.
+                let email = login.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+                identity = CachedIdentity(modifiedAt: modifiedAt, size: size, email: email == "" ? nil : email)
+            } else {
+                // Keep the row visible and retry its identity on the next scan.
+                identity = nil
+            }
+            nextCache[digest] = identity
+            accounts.append(CodexRememberedAccount(id: digest, email: identity?.email, label: poolLabels[digest]))
+        }
+        identityCache = nextCache
+        return accounts.sorted { lhs, rhs in
+            let order = lhs.sortName.localizedStandardCompare(rhs.sortName)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
     }
 
     /// 同步 auth.json 与账号池里的全部凭据内容。
@@ -96,11 +150,15 @@ final class CodexAuthMirror {
     @discardableResult
     func sync(authURL: URL, accountsDirectory: URL) -> SyncResult {
         // 账号池里的每个备份也留一份镜像：池文件被误删时还能从镜像找回。
+        var labels: [String: String] = [:]
         for url in credentialFiles(in: accountsDirectory) {
             guard let credential = CodexAuthFileReader.readCredential(at: url),
                   case let .chatgptLogin(login) = credential.status else { continue }
             store(credential, digest: login.accountDigest)
+            let label = url.deletingPathExtension().lastPathComponent
+            labels[login.accountDigest] = min(labels[login.accountDigest] ?? label, label)
         }
+        poolLabels = labels
 
         guard let credential = CodexAuthFileReader.readCredential(at: authURL),
               case let .chatgptLogin(login) = credential.status else {
@@ -155,6 +213,7 @@ final class CodexAuthMirror {
             try fileManager.setAttributes(
                 [.posixPermissions: 0o700], ofItemAtPath: directory.path)
             try credential.data.write(to: url, options: .atomic)
+            identityCache.removeValue(forKey: digest)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: url.path)
         } catch {

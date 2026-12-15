@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public struct ParsedUsageFile: Codable, Equatable, Sendable {
     public var sessionID: String?
@@ -16,27 +17,112 @@ public struct ParsedUsageFile: Codable, Equatable, Sendable {
 }
 
 public enum UsageParser {
-    /// Only these fields leave the parser. Message content is never persisted.
+    /// A checkpoint contains sanitized parser state, never a prompt or an unfinished raw line.
+    struct Checkpoint {
+        fileprivate let length: UInt64
+        fileprivate let digest: SHA256.Digest
+        fileprivate let state: State
+        var records: Int { state.result.records.count }
+    }
+
     public static func parse(url: URL) throws -> ParsedUsageFile {
+        try parse(url: url, previous: nil).file
+    }
+
+    static func parse(url: URL, previous: Checkpoint?) throws
+        -> (file: ParsedUsageFile, checkpoint: Checkpoint?, unchangedUsage: Bool) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        try handle.seek(toOffset: 0)
+        var digest = SHA256()
+        var position: UInt64 = 0
         var parser = State()
-        var pending = Data()
-        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
-            var start = chunk.startIndex
-            while let end = chunk[start...].firstIndex(of: 10) {
-                pending.append(chunk[start..<end])
-                parser.line(pending)
-                pending.removeAll(keepingCapacity: false)
-                start = end + 1
+        var resumed = false
+        let blockSize = 1 << 20
+        if let previous, previous.length < size {
+            // Codex normally appends. A verified prefix also handles in-place rewrites,
+            // replacements, and archive copies without silently assigning the wrong usage.
+            while position < previous.length {
+                let n = min(UInt64(blockSize), previous.length - position)
+                guard let chunk = try handle.read(upToCount: Int(n)), !chunk.isEmpty else { break }
+                digest.update(data: chunk)
+                position += UInt64(chunk.count)
             }
-            pending.append(chunk[start...])
+            if position == previous.length, digest.finalize() == previous.digest {
+                parser = previous.state
+                resumed = true
+            } else {
+                try handle.seek(toOffset: 0)
+                position = 0
+                digest = SHA256()
+            }
         }
-        if !pending.isEmpty {
-            if (try? JSONSerialization.jsonObject(with: pending)) != nil { parser.line(pending) }
-            else { parser.result.incomplete = true }
+
+        var pending = Data()
+        var skippingBody = false
+        var lineStart = position
+        while position < size {
+            let count = min(UInt64(blockSize), size - position)
+            guard let chunk = try handle.read(upToCount: Int(count)), !chunk.isEmpty else { break }
+            digest.update(data: chunk)
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                let end = chunk.firstLineFeed(from: start)
+                let segment = chunk[start..<(end ?? chunk.endIndex)]
+                if !skippingBody {
+                    if pending.isEmpty && end != nil {
+                        parser.line(segment)
+                    } else {
+                        pending.append(segment)
+                        if end != nil {
+                            parser.line(pending)
+                            pending = Data()
+                        } else if pending.count >= 1024, isIgnoredRecord(pending) {
+                            // A canonical response/tool output can be hundreds of MB on one line.
+                            // Its type is already known. Discard its body while finding the newline.
+                            pending = Data()
+                            skippingBody = true
+                        }
+                    }
+                }
+                guard let end else { break }
+                skippingBody = false
+                start = end + 1
+                lineStart = position + UInt64(start - chunk.startIndex)
+            }
+            position += UInt64(chunk.count)
         }
-        return parser.result
+        guard position == size else { throw CocoaError(.fileReadUnknown) }
+        let endedAtBoundary = lineStart == size
+        if !endedAtBoundary {
+            // Preserve the legacy handling of a valid final record without a linefeed.
+            if skippingBody {
+                try handle.seek(toOffset: lineStart)
+                var validator = JSONRecordValidator(handle: handle, length: Int(size - lineStart))
+                parser.result.incomplete = try !validator.isComplete()
+            } else if (try? JSONSerialization.jsonObject(with: pending)) != nil {
+                parser.line(pending)
+            } else { parser.result.incomplete = true }
+        }
+        let unchanged = resumed && previous.map {
+            let prior = $0.state.result
+            return prior.records.count == parser.result.records.count && prior.issues == parser.result.issues
+                && prior.sessionID == parser.result.sessionID && prior.parentID == parser.result.parentID
+                && prior.startedAt == parser.result.startedAt && prior.incomplete == parser.result.incomplete
+        } == true
+        let checkpoint = endedAtBoundary
+            ? Checkpoint(length: size, digest: digest.finalize(), state: parser) : nil
+        return (parser.result, checkpoint, unchanged)
+    }
+
+    // Match only top-level envelopes emitted by Codex. Other JSON layouts still use
+    // the general parser. Inspecting a bounded prefix avoids copying the tool body.
+    private static let ignoredEnvelope = try! NSRegularExpression(pattern:
+        #"^\{(?:"timestamp":"[0-9TtZz+.:-]+",)?(?:"ordinal":[0-9]+,)?(?:"type":"(?:response_item|compacted|world_state|token_usage_record|agent_reasoning|thread_name_updated)","payload":|"type":"event_msg","payload":\{"type":"(?!token_count")[a-z_]+")"#)
+    private static func isIgnoredRecord(_ data: Data) -> Bool {
+        let prefix = String(decoding: data.prefix(160), as: UTF8.self)
+        return ignoredEnvelope.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) != nil
     }
 
     public static func parse(lines: [String]) -> ParsedUsageFile {
@@ -45,7 +131,7 @@ public enum UsageParser {
         return parser.result
     }
 
-    private struct State {
+    fileprivate struct State {
         var result = ParsedUsageFile()
         var model = "unknown"
         var turnAccountID: String?
@@ -57,6 +143,7 @@ public enum UsageParser {
 
         mutating func line(_ data: Data) {
             guard !data.isEmpty else { return }
+            if data.count >= 65536, UsageParser.isIgnoredRecord(data) { return }
             // Most rollout bytes are conversation/tool bodies. Avoid JSON-decoding them.
             guard data.first == 123 || data.first == 32 else { result.issues += 1; return }
             if data.range(of: Data("\"session_meta\"".utf8)) == nil

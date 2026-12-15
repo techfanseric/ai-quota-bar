@@ -1,5 +1,7 @@
 # AI Quota Bar
 
+> **Standalone development ended on December 15, 2026.** Maintenance continues in [DeskRelay](https://github.com/techfanseric/DeskRelay), a private repository that requires access. This archive preserves the source, documentation and previous downloads. Changes marked “unreleased” are available in the final source snapshot only. There is no automatic upgrade to DeskRelay.
+
 [Product website & interactive demos](https://ai-quota-bar.pages.dev/)
 
 <p align="center">
@@ -33,13 +35,27 @@ When you switch Clash/Mihomo routes in AI Quota Bar or automatic recovery select
 
 In the quota chart, hover a dashed forecast line to see when it runs out or what remains at reset. Observed samples keep priority; the blank future area no longer shows the last refresh. The menu bar ring's comet head is now a wider, fully opaque arc with the same frame rate and fewer drawn segments. Codex reset reminders now share the inbox's 24-hour window, so updates that leave the panel stop flashing and notifying. [Release notes](./docs/releases/v1.39.9.en.md)
 
+## Unreleased macOS source · Codex reset reminders expire after 24 hours
+
+The Codex ring, unread count and repeat notifications will share the inbox’s 24-hour window. Once the last unread message expires, the ring returns to its normal display and the app clears the reset notification. Older messages remain in the local archive for deduplication. [Reset inbox guide](./docs/codex-reset-alerts.md)
+
+## Unreleased macOS source · Task counts and saved sections in the left-click menu
+
+The left-click menu remembers which provider sections and Codex accounts you open or close. Starting or finishing work and opening or quitting a client leave those choices intact. Active headings turn bold and show a blue count. When Magpie cannot distinguish tasks, the account badge shows the request count. [Source notes](./docs/releases/unreleased-left-menu-activity.en.md)
+
+## Unreleased macOS source · Codex account rings
+
+The menu bar keeps a ring for each Codex account in the order reported by local Magpie, even when idle. Dots and moving waves show requests in progress. With Magpie’s weekly surplus strategy, likely candidates for the next similar request stay bright while other rings fade. [Source notes](./docs/releases/unreleased-magpie-ring-forecast.en.md)
+
+## Unreleased macOS source · Managing Codex accounts with Magpie
+
+When Codex uses the local Magpie gateway, **Codex accounts** in the right-click menu starts collapsed. Its “Magpie · N saved” label counts the accounts AI Quota Bar remembers on this Mac. Expand it to see each saved account and a reminder to switch accounts in Magpie. The list respects **Mask accounts in menus**. Selecting another provider restores **Switch** and **Log in a new account**. [Source notes](./docs/releases/unreleased-magpie-accounts.en.md)
+
 ## v1.39.8 · Accessibility setup from the right-click menu
 
 Right-click the menu bar icon and choose **Open Settings** at the top. If brightness keys or keyboard restore needs Accessibility, the notice takes you straight to the macOS Accessibility list. Turn on AI Quota Bar. If the app is missing, drag its icon from the floating guide into the list and turn it on.
 
 If the switch is already on after an upgrade and the notice persists, select the old AI Quota Bar entry, click the minus button, then drag the current app back in. The guide stays beside System Settings. Both the guide and the menu notice disappear when the app detects the grant. [Release notes](./docs/releases/v1.39.8.en.md)
-
-The v1.39.8 download could keep the menu bar flashing for old unread Codex reset announcements after they left the inbox. v1.39.9 limits flashing and repeated notifications to the same 24-hour window as the inbox. [Release notes](./docs/releases/v1.39.9.en.md)
 
 ## v1.39.7 · Magic Keyboard brightness after reconnect
 
@@ -73,7 +89,7 @@ On macOS, **Settings → General → System → Lightweight mode** is on by defa
 
 ## v1.39.4 · Quota refresh with provider apps closed
 
-On macOS, Codex now refreshes using the saved-sign-in OAuth-first pipeline even with Codex/ChatGPT closed. If Codex is configured for a local Magpie gateway, the Codex ring prefers Magpie's multi-account quota report. The default ring follows the current account; **each account with a request actively being processed upstream now gets its own C ring** (up to three), replacing the single Codex ring while those accounts are active. Each account ring shows that account's quota and an active dot, and hovering identifies it using the existing account-masking preference. The left-click menu expands every in-use account by default, including aliased accounts, while respecting manual collapse. Idle activity returns to the existing single ring; ambiguous or temporarily unavailable account activity is explained rather than presented as idle. AIQuotaBar never touches Magpie's credentials. When Magpie is missing or unhealthy, the original active-account reader is used automatically. In **Settings → General → Menu bar**, choose **Always visible** and **Select all** to show every configured, enabled quota ring. Always-visible rings override **Follow running apps**; left-click sections still collapse automatically. Quota cycle notifications are also enabled by default: after a registered 5h/weekly/monthly window ends, AI Quota Bar refreshes and sends one deduplicated summary covering whether the old cycle was exhausted and what the new cycle has left. Notifications honor macOS permission/Focus settings, use menu account masking, and can be turned off in **Settings → Usage & Team → Refresh**. AI Quota Bar itself must keep running. These changes ship in the v1.39.4 download. [Ring scheduling research](./docs/research/magpie-ring-scheduling-2026-11-17.md) · [Release notes](./docs/releases/v1.39.4.en.md).
+On macOS, Codex now refreshes using the saved-sign-in OAuth-first pipeline even with Codex/ChatGPT closed. If Codex is configured for a local Magpie gateway, the Codex ring prefers Magpie's multi-account quota report. The unreleased build keeps a ring for every Magpie account, including idle accounts. AIQuotaBar never touches Magpie's credentials. When Magpie is missing or unhealthy, the original active-account reader is used automatically. In **Settings → General → Menu bar**, choose **Always visible** and **Select all** to show every configured, enabled quota ring. Always-visible rings override **Follow running apps**. Quota cycle notifications are also enabled by default: after a registered 5h/weekly/monthly window ends, AI Quota Bar refreshes and sends one deduplicated summary covering whether the old cycle was exhausted and what the new cycle has left. Notifications honor macOS permission/Focus settings, use menu account masking, and can be turned off in **Settings → Usage & Team → Refresh**. AI Quota Bar itself must keep running. These changes ship in the v1.39.4 download. [Ring scheduling research](./docs/research/magpie-ring-scheduling-2026-11-17.md) · [Release notes](./docs/releases/v1.39.4.en.md).
 
 macOS v1.39.4 also reconciles Codex hooks and rollout logs by turn, clearing finished/canceled work without double-counting a known child session. Turning sleep protection off no longer stops hook activity counting. Lights now follow the **model family**, not the Codex client: configured local Magpie routes drive live request counts on the Codex/Kimi/GLM/MiniMax rings, with model names and counts on hover. Direct local model tasks keep their lifecycle signal; gateway requests are not added to those same tasks. Tool gaps may show no gateway lights while task sleep protection continues. [Activity behavior and limits](./docs/task-activity-reconciliation.md).
 
@@ -105,7 +121,7 @@ Optional **Settings → General → Account display → Mask accounts in menus**
 
 [Release notes](./docs/releases/v1.39.1.en.md) · [Reset inbox guide](./docs/codex-reset-alerts.md)
 
-Public reset announcements come from codex-reset.com and codex-resets.com. Recent unread updates repeat every five minutes until acknowledged. Opening a source or closing a notification does not mark it read. The panel shows the last 24 hours, including the latest explicit reset signal after acknowledgement. Individual updates can be dismissed. Older entries stay archived locally for deduplication. Since v1.39.9, reminders also stop when updates leave the 24-hour window. These third-party announcements do not prove that your account’s quota has reset.
+Public reset announcements come from codex-reset.com and codex-resets.com. System notifications repeat every five minutes until explicitly acknowledged. Opening a source or dismissing a notification does not mark it read. The panel shows the last 24 hours (older entries stay archived locally for 30 days for deduplication); the latest explicit reset signal remains after acknowledgement, and individual updates can be dismissed. These third-party announcements do not prove that your account’s quota has reset.
 
 ## Windows v1.38.6-beta.1 · Native tray app
 
@@ -123,20 +139,22 @@ This beta includes Codex OAuth quota with CLI fallback, Kimi/GLM/MiniMax quota, 
 | All rings with companion apps closed | v1.39.6: Always visible overrides Follow running apps | No equivalent ring controls |
 | One-minute lightweight mode | v1.39.6: on by default; releases closed UI, keeps full rings | Not ported |
 | Kimi Desktop quota with client closed | v1.39.6: expired access token renews in memory | Available through its own source controls |
+| Codex account rings | Unreleased. All Magpie accounts with a weekly surplus forecast | Not ported |
 | Model-based activity rings | v1.39.6: local model metadata and actual local Magpie routes; hover shows models/counts | Not ported |
 | Quota cycle-reset notifications | v1.39.6: one deduplicated summary per registered account/model window after a successful refresh | Not ported |
 | Codex hook/log lifecycle reconciliation | v1.39.6: terminal events and child identities reconciled | Not ported |
 | Codex / Kimi / GLM / MiniMax quota | Available | Available; source controls differ |
 | Codex Watch by email | Available | Available; changes save immediately |
+| Left-click task counts and saved expansion choices | Unreleased macOS source | Not ported |
 | Pace in collapsed Codex account rows | v1.39.6: same selected window as the remaining percentage | Unavailable |
 | Immediate OpenAI checks after route changes | v1.39.10 | Unavailable |
 | Clash/Mihomo routes and connections | Available | Available |
 | Task sleep protection | Four providers | Codex tasks |
 | Local usage and mobile dashboard | Available | Available; dashboard uses a subset of Mac data |
-| Provider account management and source selection | Full Mac UI | Not at full parity |
+| Provider account management and source selection | Available. The unreleased build adds an expandable list of locally saved accounts when using Magpie | Partial support. No Magpie notice |
 | Team creation/join and member views | Available in app | Client interfaces exist; desktop onboarding remains incomplete |
 | Per-display Dim / brightness keys / credential mirror | Available | Not ported |
-| Public reset inbox and Dim status badge | v1.39.9: expired reset reminders stop after 24 hours | Not ported |
+| Public reset inbox and Dim status badge | Available | Not ported |
 | Menu account masking | Available; opt-in, menus only | Not implemented |
 | Updates | Mac installer | Check/reminder and release-page link; replace ZIP manually |
 
@@ -182,7 +200,7 @@ Control the display under the pointer with brightness keys, save per-display Dim
 
 ## New in v1.27.0
 
-Left-click menu sections now collapse instead of disappearing when "Follow running apps" hides a provider — click the header to toggle, and the state is remembered. Launch needs only one Keychain authorization (the Kimi desktop key is cached in our own vault after a single approval), and Kimi's monthly bar is segmented by day with pace (reserve/deficit) indicators.
+Version 1.27.0 introduced automatic section collapse with “Follow running apps”. The unreleased macOS build leaves expansion and collapse to you. Launch needs only one Keychain authorization (the Kimi desktop key is cached in our own vault after a single approval), and Kimi's monthly bar is segmented by day with pace (reserve/deficit) indicators.
 
 [v1.27.0 release notes](./docs/releases/v1.27.0.en.md)
 

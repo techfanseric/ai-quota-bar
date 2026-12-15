@@ -1,6 +1,8 @@
 import AIQuotaBarSleepShared
 import CryptoKit
+import Darwin
 import Foundation
+import os
 
 struct PrivilegedSleepHelperInstaller: Sendable {
     enum InstallationStatus: Equatable {
@@ -15,6 +17,10 @@ struct PrivilegedSleepHelperInstaller: Sendable {
     private let installedHelperURL: URL
     private let installedPlistURL: URL
     private let authorizedClientMarkerURL: URL
+    // The heartbeat displays installation status every 30 seconds. Only the
+    // unprivileged status check reuses digests of unchanged executable files.
+    private let digests = OSAllocatedUnfairLock(
+        initialState: [URL: (stamp: ActivityFileStamp, digest: String)]())
 
     init(bundle: Bundle = .main) {
         let contentsURL = bundle.bundleURL
@@ -74,7 +80,7 @@ struct PrivilegedSleepHelperInstaller: Sendable {
                 atPath: legacyPlistURL.path)
     }
 
-    func installationStatus() -> InstallationStatus {
+    func installationStatus(reuseUnchangedDigests: Bool = true) -> InstallationStatus {
         guard FileManager.default.isExecutableFile(
             atPath: installedHelperURL.path),
             FileManager.default.fileExists(
@@ -84,8 +90,9 @@ struct PrivilegedSleepHelperInstaller: Sendable {
             return .missing
         }
 
-        guard fileDigest(installedHelperURL)
-                == fileDigest(bundledHelperURL),
+        guard let installedDigest = fileDigest(installedHelperURL, reuseUnchanged: reuseUnchangedDigests),
+              let bundledDigest = fileDigest(bundledHelperURL, reuseUnchanged: reuseUnchangedDigests),
+              installedDigest == bundledDigest,
               let marker = try? String(
                 contentsOf: authorizedClientMarkerURL,
                 encoding: .utf8) else {
@@ -101,8 +108,8 @@ struct PrivilegedSleepHelperInstaller: Sendable {
               URL(fileURLWithPath: lines[0])
                 .standardizedFileURL.path
                 == appExecutableURL.standardizedFileURL.path,
-              lines[1].lowercased()
-                == fileDigest(appExecutableURL) else {
+              let appDigest = fileDigest(appExecutableURL, reuseUnchanged: reuseUnchangedDigests),
+              lines[1].lowercased() == appDigest else {
             return .outdated
         }
         return .installed
@@ -184,21 +191,35 @@ struct PrivilegedSleepHelperInstaller: Sendable {
                             + "\(process.terminationStatus)")
         }
 
-        guard installationStatus() == .installed else {
+        guard installationStatus(reuseUnchangedDigests: false) == .installed else {
             throw PrivilegedSleepHelperInstallerError
                 .verificationFailed
         }
     }
 
-    private func fileDigest(_ url: URL) -> String? {
-        guard let data = try? Data(
-            contentsOf: url,
-            options: .mappedIfSafe) else {
+    private func fileDigest(_ url: URL, reuseUnchanged: Bool) -> String? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let stamp = ActivityFileStamp(info)
+        if reuseUnchanged, let cached = digests.withLock({ $0[url] }),
+           cached.stamp == stamp {
+            return cached.digest
+        }
+        do {
+            var hash = SHA256()
+            while let data = try file.read(upToCount: 256 * 1024), !data.isEmpty {
+                hash.update(data: data)
+            }
+            guard ActivityFileStamp.read(url.path) == stamp else { return nil }
+            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            digests.withLock { $0[url] = (stamp, digest) }
+            return digest
+        } catch {
             return nil
         }
-        return SHA256.hash(data: data)
-            .map { String(format: "%02x", $0) }
-            .joined()
     }
 
     private func shellQuote(_ value: String) -> String {

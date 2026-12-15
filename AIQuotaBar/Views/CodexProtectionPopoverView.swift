@@ -36,15 +36,17 @@ struct CodexProtectionPopoverView: View {
             Divider()
                 .padding(.leading, 42)
 
-            closedLidRow
+            if closedLidModeManager.isSupported {
+                closedLidRow
 
-            Divider()
-                .padding(.leading, 42)
+                Divider()
+                    .padding(.leading, 42)
+            }
 
             stepAwayRow
         }
         .frame(maxWidth: .infinity)
-        .frame(height: ClashPopoverLayout.protectionSectionHeight)
+        .frame(height: ClashPopoverLayout.protectionHeight(showsClosedLid: closedLidModeManager.isSupported))
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -148,7 +150,7 @@ struct CodexProtectionPopoverView: View {
                     || isClosedLidOperationInProgress)
         }
         .padding(.horizontal, 14)
-        .frame(height: 52)
+        .frame(height: ClashPopoverLayout.closedLidRowHeight)
     }
 
     private var stepAwayRow: some View {

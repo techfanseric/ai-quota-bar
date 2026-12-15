@@ -38,6 +38,7 @@ final class CodexLocalUsageModel {
     var quotaQueueStats: CloudSyncQueue.Statistics?
     var sourceLogBytes: Int64 = 0
     var storageStats: UsageStore.StorageStats?
+    private(set) var storageStatsRevision = 0
     var lastUploadConfirmedAt: Date?
     var nextUploadAttemptAt: Date?
     private var displayedRevision: Int?
@@ -196,11 +197,10 @@ final class CodexLocalUsageModel {
             if displayedRevision != result.revision || displayedWindow != window {
                 events = result.events; displayedRevision = result.revision; displayedWindow = window
             }
-            quotaQueueStats = CloudSyncService.shared.queueStatistics()
             sourceLogBytes = result.sourceLogBytes
             files = result.files; issues = result.issues; deferred = result.deferred; incomplete = result.incomplete
-            storageStats = try await store.storageStats()
             await pruneExpendableHistoryIfDue(store: store)
+            storageStatsRevision += 1
             lastScan = Date(); error = nil
             if let connection {
                 delivery = try await store.deliveryCounts(binding: connection.binding)
@@ -210,6 +210,18 @@ final class CodexLocalUsageModel {
         guard reportingEnabled, !syncing, Date() >= nextAttempt else { return }
         syncTask = Task { await sync() }
     }
+    /// Storage totals are displayed only in Local Usage settings. Its view requests
+    /// them on appearance and after a scan or delivery while it remains visible.
+    func refreshStorageStats() async {
+        guard let store, !Task.isCancelled else { return }
+        do {
+            let stats = try await store.storageStats()
+            guard !Task.isCancelled else { return }
+            storageStats = stats
+            quotaQueueStats = CloudSyncService.shared.queueStatistics()
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
     /// Once a day, drop rows past the retention horizon that nothing can
     /// still use (cloud-confirmed or local-only) and reclaim the freed pages
     /// when the reclaim is worthwhile. Bound pending/rejected rows are never
@@ -352,7 +364,7 @@ final class CodexLocalUsageModel {
             delivery = try await store.deliveryCounts(binding: connection.binding)
             rejectionReasons = try await store.rejectionReasons(binding: connection.binding)
             syncStatus = "\(delivery["sent", default: 0]) sent · \(delivery["pending", default: 0]) pending · \(delivery["rejected", default: 0]) rejected"
-            storageStats = try await store.storageStats()
+            storageStatsRevision += 1
             failures = 0; nextAttempt = .distantPast; nextUploadAttemptAt = nil
         } catch is CancellationError { return }
         catch {
@@ -365,7 +377,7 @@ final class CodexLocalUsageModel {
             // Successful earlier batches remain visible even if a later batch fails.
             delivery = (try? await store.deliveryCounts(binding: connection.binding)) ?? delivery
             rejectionReasons = (try? await store.rejectionReasons(binding: connection.binding)) ?? rejectionReasons
-            storageStats = (try? await store.storageStats()) ?? storageStats
+            storageStatsRevision += 1
         }
     }
     /// Compare a fixed acknowledged time range with the server using this device's

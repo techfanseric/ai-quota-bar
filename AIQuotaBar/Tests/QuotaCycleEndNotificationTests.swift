@@ -151,9 +151,21 @@ final class QuotaCycleEndNotificationTests: XCTestCase {
             endTime: now.addingTimeInterval(5 * 3600),
             weeklyEndTime: nil,
             remaining: 100)
+        let id = UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: id)
+        }
+        let histories = ModelUtilizationHistoryStore(directoryURL: directory.appendingPathComponent("history"))
+        let samples = ModelQuotaSampleStore(directoryURL: directory.appendingPathComponent("samples"))
         let viewModel = UsageViewModel(
             providerPresence: { $0 == .codex },
             cycleEndNotifier: spy,
+            utilizationStore: histories,
+            quotaSampleStore: samples,
+            watchStore: CodexWatchStore(defaults: defaults),
             fetchProviderUsage: { provider in
                 guard provider == .codex else { throw UsageError.networkError(URLError(.notConnectedToInternet)) }
                 return UsageData(
@@ -165,6 +177,7 @@ final class QuotaCycleEndNotificationTests: XCTestCase {
                     subscribeTitle: nil,
                     subscribeEndTime: nil)
             })
+        defer { viewModel.stopAutoRefresh() }
         viewModel.providerUsageData = [.codex: UsageData(
             provider: .codex,
             remains: 1,
@@ -179,6 +192,7 @@ final class QuotaCycleEndNotificationTests: XCTestCase {
             await Task.yield()
         }
 
+        XCTAssertNotNil(histories.load(for: .codex).historiesOrEmpty[newModel.id])
         XCTAssertEqual(spy.payloads.count, 1)
         XCTAssertTrue(spy.payloads[0].body.contains("the new cycle has 100% left"))
     }

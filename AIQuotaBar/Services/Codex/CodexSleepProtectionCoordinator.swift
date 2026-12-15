@@ -105,8 +105,7 @@ final class CodexSleepProtectionCoordinator {
     /// Codex 账号此刻的归属状态（哪个账号正在被用）。
     ///
     /// 与 `ringActivityCounts` 正交：后者按**模型族**计数，决定流光画在
-    /// 哪个环上；前者按**账号**计数，决定 Codex 这一栏画几个环、每个环
-    /// 画哪个账号的额度。
+    /// 哪个供应商上。前者按账号计数，给各个 Codex 环提供独立的活动状态。
     private(set) var codexAccountUsage = MagpieAccountUsage.idle
     private(set) var protectedProviders: Set<UsageProvider> = [.codex]
     private(set) var protectionStatus: CodexSleepProtectionStatus = .idle
@@ -726,12 +725,11 @@ final class CodexSleepProtectionCoordinator {
     ) -> [String] {
         let cutoff = now.addingTimeInterval(
             -Self.mobileActivityFreshnessWindow)
+        let lines: [CodexSafeProgressLine] = activeSessionIDs.flatMap {
+            localActivitySnapshot.sessionActivities[$0]?.progressLines ?? []
+        }
         var seen = Set<String>()
-        return Array(activeSessionIDs
-            .flatMap {
-                localActivitySnapshot.sessionActivities[$0]?
-                    .progressLines ?? []
-            }
+        return Array(lines
             .filter { $0.at >= cutoff && $0.at <= now }
             .sorted { $0.at > $1.at }
             .filter { seen.insert($0.text).inserted }
@@ -763,6 +761,7 @@ final class CodexSleepProtectionCoordinator {
     }
 
     private func refreshMergedActivity() {
+        let wasWorking = activeTurnCount > 0
         // Hook-tracked turns have no heartbeat of their own; reap the ones
         // whose Stop event never arrived (kill -9, lost hook) so they cannot
         // pin the ring in "working" forever.
@@ -814,7 +813,14 @@ final class CodexSleepProtectionCoordinator {
         .compactMap { $0 }
         .max()
         refreshModelActivity()
-        applyCurrentState()
+        // Only entering or leaving the working state needs IOKit work.
+        // The assertion controller renews user activity on its own timer.
+        // The grace timer, preference changes and session lock reconcile directly.
+        if wasWorking != (activeTurnCount > 0) {
+            applyCurrentState()
+        } else if case .failed = protectionStatus {
+            applyCurrentState()
+        }
     }
 
     private func refreshModelActivity() {
@@ -823,7 +829,11 @@ final class CodexSleepProtectionCoordinator {
         }
         modelActivity = ProviderModelActivity.codex(
             turns: live, gateway: magpieActivitySnapshot)
-        let resolvedAccountUsage = MagpieAccountUsageResolver.resolve(magpieActivitySnapshot)
+        let rootBySession = Dictionary(
+            live.map { ($0.key.sessionID, $0.value.rootSessionID) },
+            uniquingKeysWith: { first, _ in first })
+        let resolvedAccountUsage = MagpieAccountUsageResolver.resolve(
+            magpieActivitySnapshot, rootBySession: rootBySession)
         if resolvedAccountUsage.state != .unavailable {
             codexAccountUsage = resolvedAccountUsage
         } else if codexAccountUsage.state != .unavailable {
@@ -975,8 +985,8 @@ final class CodexSleepProtectionCoordinator {
     private func scheduleTurnEndGraceTimer(after interval: TimeInterval) {
         guard turnEndGracePeriod > 0 else { return }
         turnEndGraceTimer?.invalidate()
-        let timer = Timer.scheduledTimer(
-            withTimeInterval: max(0.01, interval),
+        let timer = Timer(
+            timeInterval: max(0.01, interval),
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -993,6 +1003,7 @@ final class CodexSleepProtectionCoordinator {
             }
         }
         timer.tolerance = 0
+        RunLoop.main.add(timer, forMode: .common)
         turnEndGraceTimer = timer
     }
 

@@ -77,11 +77,16 @@ final class ClosedLidModeManager {
     private static let heartbeatInterval: TimeInterval = 30
     private static let heartbeatTimeout: TimeInterval = 90
 
+    let isSupported: Bool
+    private var enabledPreference: Bool
     var isEnabled: Bool {
-        didSet {
-            defaults.set(isEnabled, forKey: Self.enabledKey)
+        get { enabledPreference }
+        set {
+            guard isSupported else { return }
+            enabledPreference = newValue
+            defaults.set(newValue, forKey: Self.enabledKey)
             refreshBrightnessArming()
-            reconcile(allowInstallation: isEnabled)
+            reconcile(allowInstallation: newValue)
         }
     }
 
@@ -118,22 +123,20 @@ final class ClosedLidModeManager {
         defaults: UserDefaults = .standard,
         bundle: Bundle = .main,
         helperInstaller: PrivilegedSleepHelperInstaller? = nil,
-        closedLidBrightnessController: ClosedLidBrightnessController? = nil
+        closedLidBrightnessController: ClosedLidBrightnessController? = nil,
+        isSupported: Bool = ClamshellHardware.isSupported
     ) {
         self.defaults = defaults
+        self.isSupported = isSupported
         self.helperInstaller = helperInstaller
             ?? PrivilegedSleepHelperInstaller(bundle: bundle)
         self.closedLidBrightnessController = closedLidBrightnessController
             ?? ClosedLidBrightnessController(defaults: defaults)
-        if defaults.object(forKey: Self.enabledKey) == nil {
-            isEnabled = false
-        } else {
-            isEnabled = defaults.bool(forKey: Self.enabledKey)
-        }
+        enabledPreference = isSupported && defaults.bool(forKey: Self.enabledKey)
     }
 
     func start() {
-        guard !hasStarted else { return }
+        guard isSupported, !hasStarted else { return }
         hasStarted = true
         closedLidBrightnessController.recoverPendingRestore()
         heartbeatTimer = Timer.scheduledTimer(
@@ -149,6 +152,7 @@ final class ClosedLidModeManager {
     }
 
     func stop() {
+        guard isSupported else { return }
         hasStarted = false
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
@@ -159,7 +163,7 @@ final class ClosedLidModeManager {
     }
 
     func setTaskActive(_ active: Bool) {
-        guard isTaskActive != active else { return }
+        guard isSupported, isTaskActive != active else { return }
         isTaskActive = active
         if !active {
             maximumDurationReachedForCurrentTask = false

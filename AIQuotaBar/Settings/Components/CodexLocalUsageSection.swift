@@ -102,6 +102,7 @@ struct CodexLocalUsageSection: View {
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
         }
 
+        .task(id: model.storageStatsRevision) { await model.refreshStorageStats() }
         .onChange(of: model.days) { _, _ in model.teamRows = []; model.teamDevices = []; model.teamAccounts = [] }
     }
     private func bytes(_ value: Int64) -> String {

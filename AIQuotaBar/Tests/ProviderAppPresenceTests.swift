@@ -100,8 +100,10 @@ final class ProviderAppPresenceTests: XCTestCase {
         let viewModel = UsageViewModel(
             providerPresence: { _ in true },
             appPresenceMonitor: monitor)
-        let previousMode = UserDefaults.standard.object(forKey: MenuBarRingDisplayMode.storageKey)
-        addTeardownBlock { UserDefaults.standard.set(previousMode, forKey: MenuBarRingDisplayMode.storageKey) }
+        let defaults = UserDefaults.standard
+        let keys = [MenuBarRingDisplayMode.storageKey, UsageViewModel.followRunningAppsKey]
+        let saved = keys.map { ($0, defaults.object(forKey: $0)) }
+        addTeardownBlock { saved.forEach { UserDefaults.standard.set($0.1, forKey: $0.0) } }
         viewModel.menuBarRingDisplayMode = .automatic
         return viewModel
     }
@@ -110,7 +112,6 @@ final class ProviderAppPresenceTests: XCTestCase {
     func testFollowRunningAppsHidesProvidersWhoseAppIsClosed() {
         let viewModel = makeViewModel(running: [.codex, .kimi])
         viewModel.followRunningApps = true
-        defer { resetFollowAndCollapse(viewModel) }
 
         XCTAssertTrue(viewModel.isProviderDisplayedInMenus(.codex))
         XCTAssertTrue(viewModel.isProviderDisplayedInMenus(.kimi))
@@ -140,6 +141,7 @@ final class ProviderAppPresenceTests: XCTestCase {
         defer { saved.forEach { defaults.set($0.1, forKey: $0.0) } }
         defaults.removeObject(forKey: UsageViewModel.pausedProvidersKey)
         let viewModel = makeViewModel(running: [])
+        let original = viewModel.leftClickMenuDisplayPreferences
         viewModel.followRunningApps = true
         viewModel.menuBarAppearance = .compactRing
         viewModel.menuBarRingDisplayMode = .all
@@ -149,8 +151,7 @@ final class ProviderAppPresenceTests: XCTestCase {
         XCTAssertFalse(viewModel.isMenuBarDisplayIntentionallyHidden)
         XCTAssertEqual(viewModel.menuBarSnapshots.map(\.provider), MenuBarRingPreferences.providerOrder)
         XCTAssertTrue(UsageProvider.allCases.allSatisfy(viewModel.isProviderDisplayedInMenus))
-        // Following still collapses the left-click sections independently.
-        XCTAssertTrue(UsageProvider.allCases.allSatisfy(viewModel.isProviderCollapsed))
+        XCTAssertEqual(viewModel.leftClickMenuDisplayPreferences, original)
 
         viewModel.usageData = CodexUsageDataMapper.mapToUsageData(
             snapshot: UsageSnapshot(
@@ -200,7 +201,6 @@ final class ProviderAppPresenceTests: XCTestCase {
         let viewModel = makeViewModel(running: [.codex])
         viewModel.followRunningApps = true
         defer {
-            resetFollowAndCollapse(viewModel)
             viewModel.setProviderEnabled(true, provider: .codex)
         }
         viewModel.setProviderEnabled(false, provider: .codex)
@@ -211,57 +211,33 @@ final class ProviderAppPresenceTests: XCTestCase {
     // MARK: - Left-click menu collapse state
 
     @MainActor
-    private func resetFollowAndCollapse(_ viewModel: UsageViewModel) {
-        viewModel.followRunningApps = false
-        UsageProvider.allCases.forEach {
-            viewModel.leftClickMenuDisplayPreferences
-                .setProviderCollapsed(false, provider: $0)
-        }
-    }
+    func testFollowingAppLaunchAndQuitPreservesManualMenuChoices() {
+        let defaults = UserDefaults.standard
+        let keys = [UsageViewModel.followRunningAppsKey, LeftClickMenuDisplayPreferences.storageKey]
+        let saved = keys.map { ($0, defaults.object(forKey: $0)) }
+        defer { saved.forEach { defaults.set($0.1, forKey: $0.0) } }
 
-    @MainActor
-    func testEnablingFollowCollapsesProvidersWithoutRunningApps() {
-        let viewModel = makeViewModel(running: [.codex])
-        defer { resetFollowAndCollapse(viewModel) }
-
-        viewModel.followRunningApps = true
-
-        XCTAssertFalse(viewModel.isProviderCollapsed(.codex))
-        XCTAssertTrue(viewModel.isProviderCollapsed(.kimi))
-        XCTAssertTrue(viewModel.isProviderCollapsed(.glm))
-        XCTAssertTrue(viewModel.isProviderCollapsed(.miniMax))
-    }
-
-    @MainActor
-    func testAppQuitCollapsesOnlyTheAffectedProvider() {
         let running = LockedRunningApps([.codex, .kimi])
         let monitor = ProviderAppPresenceMonitor { running.snapshots() }
         let viewModel = UsageViewModel(
             providerPresence: { _ in true },
             appPresenceMonitor: monitor)
-        defer { resetFollowAndCollapse(viewModel) }
+        viewModel.leftClickMenuDisplayPreferences = LeftClickMenuDisplayPreferences()
+        viewModel.toggleProviderCollapsed(.codex)
         viewModel.followRunningApps = true
-        viewModel.syncCollapsedProvidersWithRunningApps()
-
-        // 用户手动展开应用未运行的 GLM。
-        viewModel.toggleProviderCollapsed(.glm)
+        XCTAssertTrue(viewModel.isProviderCollapsed(.codex))
         XCTAssertFalse(viewModel.isProviderCollapsed(.glm))
 
-        // Kimi 退出：只收起 Kimi，手动展开的 GLM 保持不变。
-        running.set([.codex])
+        running.set([])
         monitor.refresh()
         viewModel.handleAppPresenceChanged()
+        XCTAssertFalse(viewModel.isProviderCollapsed(.kimi))
 
-        XCTAssertTrue(viewModel.isProviderCollapsed(.kimi))
-        XCTAssertFalse(viewModel.isProviderCollapsed(.codex))
-        XCTAssertFalse(viewModel.isProviderCollapsed(.glm))
-
-        // Kimi 重新打开：自动展开。
         running.set([.codex, .kimi])
         monitor.refresh()
         viewModel.handleAppPresenceChanged()
-
-        XCTAssertFalse(viewModel.isProviderCollapsed(.kimi))
+        XCTAssertTrue(viewModel.isProviderCollapsed(.codex))
+        XCTAssertEqual(LeftClickMenuDisplayPreferences.load().collapsedProviders, [.codex])
     }
 
     @MainActor

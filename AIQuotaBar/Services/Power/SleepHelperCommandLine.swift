@@ -17,6 +17,11 @@ enum SleepHelperCommandLine {
             return nil
         }
 
+        guard ClamshellHardware.isSupported else {
+            print("sleep-helper: unsupported on Macs without a physical lid")
+            return command == .status ? 0 : 1
+        }
+
         switch command {
         case .status:
             print(

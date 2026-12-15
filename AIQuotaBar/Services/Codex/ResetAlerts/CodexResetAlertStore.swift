@@ -10,7 +10,7 @@ final class CodexResetAlertStore {
     nonisolated static let pollInterval: TimeInterval = 60
     nonisolated static let reminderInterval: TimeInterval = 5 * 60
     /// Reset announcements remain in the local archive for 30 days so their
-    /// revisions can be deduplicated, but the UI only displays the last 24h.
+    /// revisions can be deduplicated. The panel and reminders share a 24h window.
     nonisolated static let historyInterval: TimeInterval = 30 * 24 * 60 * 60
     nonisolated static let displayInterval: TimeInterval = 24 * 60 * 60
     static let storageKey = "codexResetAlerts.v1"
@@ -26,21 +26,19 @@ final class CodexResetAlertStore {
         var initialized: Set<CodexResetFeed> = []
     }
 
-    private(set) var entries: [Entry] {
-        didSet { updateDisplayEntries() }
-    }
-    private(set) var displayEntries: [Entry] = []
+    private(set) var entries: [Entry]
+    private(set) var displayEntries: [Entry]
     private(set) var lastChecked: [CodexResetFeed: Date] = [:]
     private(set) var failures: Set<CodexResetFeed> = []
     private(set) var notificationsDenied = false
     private(set) var isRefreshing = false
     @ObservationIgnored private var archive: Archive
-    @ObservationIgnored private var displayCutoff: Date
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let notifications: any CodexResetNotifying
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var displayExpirationTimer: Timer?
     @ObservationIgnored private var nextAttempt: [CodexResetFeed: Date] = [:]
     @ObservationIgnored private var lastReminder: Date?
     @ObservationIgnored private var lastRemindedIDs: Set<String> = []
@@ -69,20 +67,19 @@ final class CodexResetAlertStore {
     }
 
     init(defaults: UserDefaults = .standard, session: URLSession = .shared,
-         notifications: (any CodexResetNotifying)? = nil, now: Date = .now) {
+         notifications: (any CodexResetNotifying)? = nil) {
         self.defaults = defaults
         self.session = session
         self.notifications = notifications ?? CodexResetNotificationService.shared
         var saved = defaults.data(forKey: Self.storageKey)
             .flatMap { try? JSONDecoder().decode(Archive.self, from: $0) } ?? Archive()
-        let hadUnread = saved.entries.contains { !$0.isRead || $0.alert.isLocalTest }
-        saved.entries = Self.retainedEntries(saved.entries.filter { !$0.alert.isLocalTest }, now: now)
-        displayCutoff = now.addingTimeInterval(-Self.displayInterval)
+        let hadLocalTests = saved.entries.contains { $0.alert.isLocalTest }
+        saved.entries = Self.retainedEntries(saved.entries.filter { !$0.alert.isLocalTest }, now: .now)
         archive = saved
         entries = saved.entries
-        updateDisplayEntries()
+        displayEntries = Self.visibleEntries(in: saved.entries, now: .now)
         persist()
-        if hadUnread && displayUnread.isEmpty { self.notifications.clearDeliveredNotification() }
+        if hadLocalTests && displayUnread.isEmpty { self.notifications.clearDeliveredNotification() }
     }
 
     /// In-memory preview using the real unread/rendering/notification path.
@@ -96,6 +93,7 @@ final class CodexResetAlertStore {
                 : "Yellow dot and quota ring preview. Local test only; your quota has not reset. Mark read to stop.",
             url: CodexResetAlert.Source.reset.url, scheduledFor: nil)
         entries.insert(Entry(alert: alert, isRead: false), at: 0)
+        updateDisplay(now: now)
         NSLog("aiquotabar: local reset-alert preview triggered")
         await remindIfNeeded(now: now)
     }
@@ -104,12 +102,37 @@ final class CodexResetAlertStore {
         entries.filter { $0.alert.publishedAt >= now.addingTimeInterval(-Self.historyInterval) }
     }
 
-    private func updateDisplayEntries() {
-        let displayed = entries.filter { $0.alert.publishedAt >= displayCutoff }
-        guard displayed != displayEntries else { return }
-        let hadUnread = !displayUnread.isEmpty
-        displayEntries = displayed
-        if hadUnread && displayUnread.isEmpty { notifications.clearDeliveredNotification() }
+    private static func visibleEntries(in entries: [Entry], now: Date) -> [Entry] {
+        entries.filter {
+            $0.alert.publishedAt.addingTimeInterval(displayInterval) > now
+        }
+    }
+
+    private func updateDisplay(now: Date) {
+        let visible = Self.visibleEntries(in: entries, now: now)
+        if visible != displayEntries {
+            let hadUnread = !displayUnread.isEmpty
+            displayEntries = visible
+            if hadUnread && displayUnread.isEmpty {
+                notificationsDenied = false
+                notifications.clearDeliveredNotification()
+            }
+        }
+        guard loop != nil else { return }
+        let nextExpiration = visible.map(\.alert.publishedAt).min()?.addingTimeInterval(Self.displayInterval)
+        guard nextExpiration != displayExpirationTimer?.fireDate else { return }
+        displayExpirationTimer?.invalidate()
+        displayExpirationTimer = nil
+        guard let nextExpiration else { return }
+        let timer = Timer(fire: nextExpiration, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.displayExpirationTimer = nil
+                self.updateDisplay(now: .now)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        displayExpirationTimer = timer
     }
 
     func start() {
@@ -129,23 +152,32 @@ final class CodexResetAlertStore {
                 guard self != nil else { return }
             }
         }
+        updateDisplay(now: .now)
+        if displayUnread.isEmpty {
+            notifications.clearDeliveredNotification()
+            let archivedUnreadCount = unread.count
+            if archivedUnreadCount > 0 {
+                NSLog("aiquotabar: reset-alert startup; visible unread=0; archived unread=%ld", archivedUnreadCount)
+            }
+        }
     }
 
     func stop() {
         loop?.cancel()
         loop = nil
+        displayExpirationTimer?.invalidate()
+        displayExpirationTimer = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
     }
 
-    func refresh(force: Bool = false, now: Date = .now) async {
-        // Expire reminders even while the feeds are unreachable or unchanged.
-        displayCutoff = now.addingTimeInterval(-Self.displayInterval)
-        updateDisplayEntries()
+    func refresh(force: Bool = false, now: Date? = nil) async {
+        let startedAt = now ?? .now
+        updateDisplay(now: startedAt)
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        let feeds = CodexResetFeed.allCases.filter { force || now >= nextAttempt[$0, default: .distantPast] }
+        let feeds = CodexResetFeed.allCases.filter { force || startedAt >= nextAttempt[$0, default: .distantPast] }
         // Each feed commits independently: one unavailable site never suppresses
         // fresh news from the other, or marks the failed feed as initialized.
         await withTaskGroup(of: (CodexResetFeed, Data?, TimeInterval).self) { group in
@@ -171,22 +203,25 @@ final class CodexResetAlertStore {
             }
             for await (feed, data, retryDelay) in group {
                 guard !Task.isCancelled else { continue }
+                let checkedAt = now ?? .now
                 do {
                     guard let data else { throw URLError(.badServerResponse) }
-                    let alerts = try feed.decode(data, now: now)
-                    ingest(alerts, feed: feed, now: now)
-                    lastChecked[feed] = now
+                    let alerts = try feed.decode(data, now: checkedAt)
+                    ingest(alerts, feed: feed, now: checkedAt)
+                    lastChecked[feed] = checkedAt
                     failures.remove(feed)
-                    nextAttempt[feed] = now.addingTimeInterval(Self.pollInterval)
+                    nextAttempt[feed] = checkedAt.addingTimeInterval(Self.pollInterval)
                 } catch {
                     failures.insert(feed)
-                    nextAttempt[feed] = now.addingTimeInterval(max(Self.reminderInterval, retryDelay))
+                    nextAttempt[feed] = checkedAt.addingTimeInterval(max(Self.reminderInterval, retryDelay))
                 }
             }
         }
         guard !Task.isCancelled else { return }
-        pruneReadHistory(now: now)
-        await remindIfNeeded(now: now)
+        let finishedAt = now ?? .now
+        pruneReadHistory(now: finishedAt)
+        updateDisplay(now: finishedAt)
+        await remindIfNeeded(now: finishedAt)
     }
 
     func ingest(_ alerts: [CodexResetAlert], feed: CodexResetFeed, now: Date = .now) {
@@ -202,13 +237,13 @@ final class CodexResetAlertStore {
                alert.kind == .scheduled || alert.kind == .clue {
                 continue // A late/stale preview cannot roll a confirmation back.
             }
-            // Baseline old history as read. The display window independently
-            // determines whether a new revision is eligible for reminders.
+            // Baseline old history without marking it unread. Afterwards even
+            // delayed revisions are recorded, with reminders limited to 24h.
             // Another feed from this site may already have established this
             // announcement. Its newly observed revision is an update, even if
             // this particular feed is succeeding for the first time.
             let historical = firstFetch && !updated.contains { $0.alert.key == alert.key }
-                && alert.publishedAt < now.addingTimeInterval(-Self.displayInterval)
+                && alert.publishedAt.addingTimeInterval(Self.displayInterval) <= now
             // Status + history share identities within codex-resets.com. A stale
             // history response must not overwrite a scheduled/confirmed revision.
             updated.removeAll { $0.alert.key == alert.key }
@@ -219,27 +254,30 @@ final class CodexResetAlertStore {
         // have independent lifetimes. Reading the pin never re-arms a reminder.
         entries = Self.retainedEntries(updated, now: now)
         persist()
+        updateDisplay(now: now)
     }
 
-    func acknowledge(ids: Set<String>) {
+    func acknowledge(ids: Set<String>, now: Date = .now) {
         guard entries.contains(where: { !$0.isRead && ids.contains($0.id) }) else { return }
         let updated = entries.map { entry in
             var result = entry
             if ids.contains(entry.id) { result.isRead = true }
             return result
         }
-        entries = Self.retainedEntries(updated, now: .now)
+        entries = Self.retainedEntries(updated, now: now)
         persist()
-        NSLog("aiquotabar: reset-alert acknowledged; unread=%ld", displayUnread.count)
+        updateDisplay(now: now)
+        NSLog("aiquotabar: reset-alert acknowledged; unread=%ld", unread.count)
     }
 
     /// Removes announcements from the panel immediately. Their revisions stay
     /// in `seen`, so the next polling response cannot make the same message
     /// reappear; a newer revision is still delivered normally.
-    func dismiss(ids: Set<String>) {
+    func dismiss(ids: Set<String>, now: Date = .now) {
         guard entries.contains(where: { ids.contains($0.id) }) else { return }
         entries.removeAll { ids.contains($0.id) }
         persist()
+        updateDisplay(now: now)
         NSLog("aiquotabar: reset-alert dismissed; remaining=%ld", entries.count)
     }
 
@@ -256,20 +294,19 @@ final class CodexResetAlertStore {
     }
 
     private func remindIfNeeded(now: Date = .now) async {
-        guard !isNotifying else { return }
         let snapshot = displayUnread.map(\.alert)
         let ids = Set(snapshot.map(\.id))
-        guard !ids.isEmpty else { return }
+        guard !isNotifying, !ids.isEmpty else { return }
         guard !ids.isSubset(of: lastRemindedIDs)
             || lastReminder.map({ now.timeIntervalSince($0) >= Self.reminderInterval }) != false else { return }
         isNotifying = true
         defer { isNotifying = false }
         let result = await notifications.notify(snapshot, language: AppLanguage.current)
-        notificationsDenied = result == .denied
+        notificationsDenied = result == .denied && !displayUnread.isEmpty
         // Throttle denied/failed deliveries too; the menu-bar reminder persists.
         lastReminder = now
         lastRemindedIDs = ids
-        // The last visible update may expire or be marked read during delivery.
-        if displayUnread.isEmpty { notifications.clearDeliveredNotification() }
+        // Acknowledgement or expiry can arrive while delivery is pending.
+        if result == .delivered && displayUnread.isEmpty { notifications.clearDeliveredNotification() }
     }
 }

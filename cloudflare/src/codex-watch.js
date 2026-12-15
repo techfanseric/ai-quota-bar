@@ -25,6 +25,9 @@ const READS_LIMIT_PER_HOUR = 60;
 const PUBLISH_LIMIT_PER_HOUR = 120;
 // A publisher that stops reporting must not leave a snapshot that reads as current.
 const STALE_AFTER_MS = 3 * 3600000;
+// A quiet publisher still refreshes periodically, but identical samples do not
+// need to delete and reinsert their rows on every ten-minute poll.
+const HEARTBEAT_MS = 30 * 60000;
 
 const json = (value, status = 200, headers = {}) => new Response(JSON.stringify(value), {
   status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers }
@@ -153,6 +156,21 @@ function clampWindowSamples(windows, now) {
     : window);
 }
 
+function stablePayload(value) {
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    const windows = Array.isArray(parsed?.windows) ? parsed.windows.map(window => ({
+      name: window.name,
+      remainingPercent: window.remainingPercent,
+      resetsAt: window.resetsAt,
+      startsAt: window.startsAt ?? null,
+    })).sort((a, b) => a.name.localeCompare(b.name)) : [];
+    return JSON.stringify({ plan: parsed?.plan ?? null, windows });
+  } catch {
+    return null;
+  }
+}
+
 async function publish(request, env) {
   let payload;
   try { payload = await readBody(request); } catch (error) {
@@ -186,6 +204,23 @@ async function publish(request, env) {
     return json({ error: 'too_many_attempts' }, 429, { 'retry-after': '3600' });
   }
 
+  const current = await env.DB.prepare(
+    'SELECT account_key,payload,updated_at FROM watch_shared_quota WHERE publisher_id=?'
+  ).bind(publisher).all();
+  const currentByKey = new Map(current.results.map(row => [row.account_key, row]));
+  const nowMs = Date.now();
+  const keys = [];
+  for (const entry of accounts) keys.push(await digestKey(entry.account));
+  const quiet = current.results.length === accounts.length && accounts.every((entry, index) => {
+    const row = currentByKey.get(keys[index]);
+    const age = row ? nowMs - Date.parse(row.updated_at) : Infinity;
+    return row && age >= 0 && age < HEARTBEAT_MS && stablePayload(row.payload) === stablePayload(entry);
+  });
+  if (quiet) {
+    const updatedAt = current.results.reduce((latest, row) => row.updated_at > latest ? row.updated_at : latest, '');
+    return json({ ok: true, published: accounts.length, updated_at: updatedAt, unchanged: true });
+  }
+
   const now = new Date().toISOString();
   // Replace-the-whole-set semantics: an empty `accounts` is how a user unshares
   // everything, so revocation does not need its own endpoint and cannot half-apply.
@@ -193,7 +228,7 @@ async function publish(request, env) {
     env.DB.prepare('DELETE FROM watch_shared_quota WHERE publisher_id=?').bind(publisher),
   ];
   for (const entry of accounts) {
-    const key = await digestKey(entry.account);
+    const key = keys[accounts.indexOf(entry)];
     statements.push(env.DB.prepare(
       'INSERT INTO watch_shared_quota(account_key,publisher_id,payload,updated_at) VALUES(?,?,?,?)')
       .bind(key, publisher, JSON.stringify({ plan: entry.plan, windows: clampWindowSamples(entry.windows, now), sampled_at: now }), now));

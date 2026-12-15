@@ -1464,8 +1464,8 @@ enum AppLanguage: String, CaseIterable, Codable, Identifiable {
 
     var ringDisplayModeDescription: String {
         self == .english
-            ? "Always visible keeps selected quota rings on screen even when provider apps are closed. Work-aware follows Codex/Kimi activity."
-            : "常驻显示在服务商应用关闭时仍保留选中的额度环；工作感知根据 Codex/Kimi 的任务活动显示。"
+            ? "Always visible keeps selected quota rings on screen even when provider apps are closed. Work-aware follows Codex/Kimi activity and keeps all Magpie account rings together."
+            : "常驻显示在服务商应用关闭时仍保留选中的额度环；工作感知跟随 Codex/Kimi 的任务活动，保留 Magpie 多账号环。"
     }
 
     func ringDisplayModeName(_ mode: MenuBarRingDisplayMode) -> String {
@@ -1498,8 +1498,8 @@ enum AppLanguage: String, CaseIterable, Codable, Identifiable {
 
     var followRunningAppsDescription: String {
         self == .english
-            ? "Follow ChatGPT (Codex), ZCode (GLM), Kimi and MiniMax Code for menu-bar visibility and automatic left-click section collapse. Always visible quota rings override this visibility filter. Sections can still be toggled manually; quota refresh works with provider apps closed."
-            : "按 ChatGPT（Codex）、ZCode（GLM）、Kimi、MiniMax Code 的运行状态控制菜单栏显示和左键分区自动收起。「常驻显示」的额度环优先于此过滤。分区仍可手动切换；服务商应用关闭后也会刷新额度。"
+            ? "Follow ChatGPT (Codex), ZCode (GLM), Kimi and MiniMax Code for menu bar visibility. Always visible quota rings stay visible. The left-click menu remembers which sections you opened. Quotas keep refreshing when apps close."
+            : "按 ChatGPT（Codex）、ZCode（GLM）、Kimi、MiniMax Code 的运行状态控制菜单栏显示。「常驻显示」的额度环始终保留。左键菜单记住你手动展开或收起的分区。服务商应用关闭后也会刷新额度。"
     }
 
     var menuBarPlaceholderSectionTitle: String {
@@ -1564,9 +1564,9 @@ enum AppLanguage: String, CaseIterable, Codable, Identifiable {
     func menuBarContentDescription() -> String {
         switch self {
         case .english:
-            return "Always shows all configured, enabled providers, including MiniMax and GLM. Work-aware shows active Codex/Kimi providers, or their lowest remaining quota while idle."
+            return "Always shows all configured, enabled providers, including MiniMax and GLM. Work-aware shows active Codex/Kimi providers or the lowest quota when idle. Multiple Magpie accounts stay visible together."
         case .simplifiedChinese:
-            return "常驻模式显示所有已配置并启用的服务商，包括 MiniMax 和 GLM；工作感知模式显示活跃的 Codex/Kimi，空闲时显示其中剩余额度最少的一家。"
+            return "常驻模式显示所有已配置并启用的服务商，包括 MiniMax 和 GLM；工作感知模式显示活跃的 Codex/Kimi，空闲时显示剩余额度最少的一家。Magpie 多账号环始终一起显示。"
         }
     }
 

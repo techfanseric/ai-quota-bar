@@ -68,12 +68,20 @@ final class QuotaSymbolTests: XCTestCase {
             let frames = view.renderedFrames(scale: 2, height: 22)
             XCTAssertTrue(frames.allSatisfy { !$0.isTemplate }, "Template images discard warning colors")
             if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                XCTAssertEqual(frames.count, selfTest ? 90 : 30)
+                XCTAssertEqual(frames.count, selfTest ? 36 : 12)
                 XCTAssertNotEqual(frames[0].tiffRepresentation, frames[7].tiffRepresentation)
             }
             let bitmap = try XCTUnwrap(frames[0].representations.first as? NSBitmapImageRep)
             XCTAssertTrue(hasColor(bitmap, red: !selfTest))
         }
+    }
+
+    @MainActor
+    func testOfflinePlaceholderDoesNotPlayIdenticalFrames() {
+        let view = StatusBarCompactRingsView()
+        view.setSnapshots([templateSnapshot(state: .placeholder)], codexConnectivity: .unreachable,
+            paceDisplayMode: .staged, isSelfTesting: false, activeTaskCounts: [:], accessibilityLabel: "Offline")
+        XCTAssertEqual(view.renderedFrames(scale: 2, height: 22).count, 1)
     }
 
     @MainActor

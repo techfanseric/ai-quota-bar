@@ -33,7 +33,7 @@ final class ClashRoutePopoverController: NSObject {
         self.lightweightMode = lightweightMode ?? .shared
         super.init()
         observeSectionChanges()
-        observePermissionChanges()
+        observeLayoutChanges()
     }
 
     var loadedPanel: MenuBarPanel? { panel }
@@ -58,12 +58,7 @@ final class ClashRoutePopoverController: NSObject {
             })
         hostingView = host
 
-        let contentSize = NSSize(
-            width: ClashPopoverLayout.width,
-            height: ClashPopoverLayout.panelHeight(
-                routesCollapsed: displayStore.isRoutesCollapsed,
-                connectionsCollapsed: displayStore.isConnectionsCollapsed,
-                accountsCollapsed: displayStore.isAccountsCollapsed))
+        let contentSize = currentContentSize()
         host.frame = NSRect(
             origin: .zero,
             size: contentSize)
@@ -146,19 +141,19 @@ final class ClashRoutePopoverController: NSObject {
     }
 
     private func currentContentSize() -> NSSize {
-        NSSize(
-            width: ClashPopoverLayout.width,
-            height: ClashPopoverLayout.panelHeight(
-                routesCollapsed: displayStore.isRoutesCollapsed,
-                connectionsCollapsed: displayStore.isConnectionsCollapsed,
-                accountsCollapsed: displayStore.isAccountsCollapsed,
-                accountsContentHeight: ClashPopoverLayout.accountsContentHeight(
-                    stashCount: accountStore.stashedAccounts.count,
-                    legacyCount: accountStore.legacyBackupFileNames.count,
-                    hasPending: accountStore.pendingRequest != nil,
-                    hasStatus: accountStore.statusMessage != nil),
-                showsPermissionNotice: showsPermissionNotice,
-                maximumHeight: displayStore.panelMaximumHeight))
+        let magpieManaged = accountStore.isMagpieAccountSwitchingManaged
+        let collapsed = displayStore.accountsCollapsed(magpieManaged: magpieManaged)
+        let height = ClashPopoverLayout.panelHeight(
+            routesCollapsed: displayStore.isRoutesCollapsed,
+            connectionsCollapsed: displayStore.isConnectionsCollapsed,
+            accountsCollapsed: collapsed,
+            accountsContentHeight: ClashPopoverLayout.accountsContentHeight(for: accountStore),
+            showsPermissionNotice: showsPermissionNotice,
+            showsClosedLid: sleepProtectionCoordinator.closedLidModeManager.isSupported,
+            showsRememberedAccounts: magpieManaged && !collapsed,
+            maximumHeight: displayStore.panelMaximumHeight)
+        return NSSize(width: ClashPopoverLayout.width,
+                      height: min(height, displayStore.panelMaximumHeight ?? height))
     }
 
     /// 展开收起变化时：重算面板高度；收起/展开 connections 增删 live 轮询；
@@ -195,14 +190,17 @@ final class ClashRoutePopoverController: NSObject {
         stepAwayDimController.needsAccessibilityNotice(brightnessKeysEnabled: PointerBrightnessController.shared.enabled)
     }
 
-    private func observePermissionChanges() {
+    private func observeLayoutChanges() {
         withObservationTracking {
             _ = showsPermissionNotice
+            if accountStore.isMagpieAccountSwitchingManaged, displayStore.magpieAccountsExpanded {
+                _ = accountStore.rememberedAccountCount
+            }
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if isShown { resizePanel() }
-                observePermissionChanges()
+                observeLayoutChanges()
             }
         }
     }

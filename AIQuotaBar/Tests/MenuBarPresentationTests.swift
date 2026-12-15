@@ -967,6 +967,8 @@ final class MenuBarPresentationTests: XCTestCase {
             MenuBarRingPreferences.providersKey,
             MenuBarAppearance.storageKey,
             CloudSyncSettings.enabledKey,
+            UsageViewModel.followRunningAppsKey,
+            UsageViewModel.pausedProvidersKey,
         ]
         let previousValues = keys.map { key in
             (key: key, value: defaults.object(forKey: key))
@@ -989,7 +991,10 @@ final class MenuBarPresentationTests: XCTestCase {
             forKey: MenuBarAppearance.storageKey)
         defaults.set(false, forKey: CloudSyncSettings.enabledKey)
 
-        let viewModel = UsageViewModel()
+        defaults.set(false, forKey: UsageViewModel.followRunningAppsKey)
+        defaults.removeObject(forKey: UsageViewModel.pausedProvidersKey)
+        let viewModel = UsageViewModel(providerPresence: { $0 == .codex })
+        viewModel.menuBarRingSelectedProviders = [.codex]
         viewModel.isLoading = true
         viewModel.usageData = nil
         let displayed = MenuBarCompactSnapshotSelector.select(

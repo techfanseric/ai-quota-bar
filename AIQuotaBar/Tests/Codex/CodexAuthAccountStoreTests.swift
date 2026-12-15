@@ -163,6 +163,73 @@ final class CodexAuthAccountStoreTests: XCTestCase {
 
     // MARK: - 切换
 
+    private func writeMagpieConfiguration(in root: URL) throws {
+        try """
+        model_provider = "magpie"
+        [model_providers.magpie]
+        base_url = "http://127.0.0.1:3425/v1"
+        """.write(to: root.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+    }
+
+    func testMagpieManagementBlocksStaleAccountActionsAndRetainsTheMirror() throws {
+        let fixture = try makeFixture()
+        let auth = fixture.root.appendingPathComponent("auth.json")
+        let before = try Data(contentsOf: auth)
+        let legacyName = "auth older.json"
+        let legacy = fixture.root.appendingPathComponent(legacyName)
+        try Self.writeLoginFixture(accountEmail: "old@example.com", accountID: "older", to: legacy)
+        try writeMagpieConfiguration(in: fixture.root)
+        fixture.store.requestSwitch(to: "bob")
+        fixture.store.requestLoginNewAccount()
+        fixture.store.renameStashedAccount("bob", to: "renamed")
+        fixture.store.deleteStashedAccount("bob")
+        fixture.store.importLegacyBackup(legacyName)
+        fixture.store.refresh()
+
+        XCTAssertTrue(fixture.store.isMagpieAccountSwitchingManaged)
+        XCTAssertNil(fixture.store.pendingRequest)
+        XCTAssertEqual(try Data(contentsOf: auth), before)
+        XCTAssertEqual(fixture.store.stashedAccounts.map(\.label), ["bob"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path))
+        XCTAssertEqual(fixture.store.rememberedAccountCount, 2)
+        XCTAssertEqual(fixture.openedAppsCount(), 0)
+        XCTAssertEqual(fixture.notifications().count, 0)
+
+        try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("config.toml"))
+        fixture.store.requestSwitch(to: "bob")
+        XCTAssertFalse(fixture.store.isMagpieAccountSwitchingManaged)
+        XCTAssertEqual(fixture.store.stashedAccounts.map(\.label), ["alice"])
+    }
+
+    func testMagpieTakesOverPendingSwitchBeforeAutoQuit() throws {
+        let fixture = try makeFixture()
+        fixture.setDesktopAppRunning(true)
+        fixture.store.requestSwitch(to: "bob")
+        XCTAssertNotNil(fixture.store.pendingRequest)
+        try writeMagpieConfiguration(in: fixture.root)
+        fixture.store.exitMode = .automatic
+        fixture.store.evaluatePendingRequest()
+        XCTAssertNil(fixture.store.pendingRequest)
+        XCTAssertTrue(fixture.store.isMagpieAccountSwitchingManaged)
+        XCTAssertEqual(fixture.autoQuitCount(), 0)
+        fixture.setDesktopAppRunning(false)
+        fixture.store.evaluatePendingRequest()
+        XCTAssertEqual(fixture.usageRefreshCount(), 0)
+        XCTAssertEqual(fixture.openedAppsCount(), 0)
+    }
+
+    func testWatchingCountsMirroredAccountsEvenWhenTheyLeaveThePool() throws {
+        let fixture = try makeFixture()
+        try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("accounts/bob.json"))
+        try Self.writeLoginFixture(accountEmail: "new@example.com", accountID: "new",
+                                   to: fixture.root.appendingPathComponent("auth.json"))
+        try writeMagpieConfiguration(in: fixture.root)
+        fixture.store.startAuthWatching()
+        defer { fixture.store.stopAuthWatching() }
+        XCTAssertTrue(fixture.store.isMagpieAccountSwitchingManaged)
+        XCTAssertEqual(fixture.store.rememberedAccountCount, 3)
+    }
+
     func testSwitchStashesCurrentAndPromotesTarget() throws {
         let fixture = try makeFixture()
 
@@ -188,7 +255,7 @@ final class CodexAuthAccountStoreTests: XCTestCase {
     }
 
     /// 切换成功后应立即刷新本机用量模型的当前账号，
-    /// 左键菜单不等 60s 定时就能把新账号展开、旧账号收起。
+    /// 左键菜单不等 60s 定时就能标识当前账号，手动折叠偏好保持不变。
     func testSwitchRefreshesUsageAccountImmediately() throws {
         let fixture = try makeFixture()
 

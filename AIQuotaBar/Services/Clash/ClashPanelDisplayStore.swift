@@ -16,8 +16,10 @@ enum ClashPanelSection: String, Codable, CaseIterable, Sendable {
 @Observable
 final class ClashPanelDisplayStore {
     static let storageKey = "clashPanelDisplayPreferences"
+    private static let magpieAccountsExpandedKey = "magpieRememberedAccountsExpanded"
 
     private(set) var collapsedSections: Set<ClashPanelSection>
+    private(set) var magpieAccountsExpanded: Bool
 
     /// 面板可用的最大高度（锚点所在屏幕可用高度的 90%）。
     /// 由 ClashRoutePopoverController 在展示 / 重排时写入，不持久化；
@@ -28,6 +30,7 @@ final class ClashPanelDisplayStore {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        magpieAccountsExpanded = defaults.bool(forKey: Self.magpieAccountsExpandedKey)
         if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode(
                 Set<ClashPanelSection>.self,
@@ -45,6 +48,19 @@ final class ClashPanelDisplayStore {
 
     var isAccountsCollapsed: Bool {
         collapsedSections.contains(.accounts)
+    }
+
+    func accountsCollapsed(magpieManaged: Bool) -> Bool {
+        magpieManaged ? !magpieAccountsExpanded : isAccountsCollapsed
+    }
+
+    func toggleAccounts(magpieManaged: Bool) {
+        if magpieManaged {
+            magpieAccountsExpanded.toggle()
+            defaults.set(magpieAccountsExpanded, forKey: Self.magpieAccountsExpandedKey)
+        } else {
+            toggle(.accounts)
+        }
     }
 
     var isConnectionsCollapsed: Bool {

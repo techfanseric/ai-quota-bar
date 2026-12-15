@@ -394,11 +394,12 @@ enum MobileDashboardSnapshotBuilder {
             hookActionRequired = true
         }
 
+        let lidManager = coordinator.closedLidModeManager
         let lidStatus: (String, String?)
         let closedLidActionRequired: Bool
-        switch coordinator.closedLidModeManager.status {
+        switch lidManager.status {
         case .disabled:
-            lidStatus = ("disabled", nil)
+            lidStatus = (lidManager.isSupported ? "disabled" : "unsupported", nil)
             closedLidActionRequired = false
         case .requiresInstallation:
             lidStatus = ("requiresInstallation", nil)
@@ -443,7 +444,7 @@ enum MobileDashboardSnapshotBuilder {
                 coordinator.preventScreenSaverEffective,
             hookStatus: hookStatus,
             hookActionRequired: hookActionRequired,
-            closedLidEnabled: coordinator.closedLidModeManager.isEnabled,
+            closedLidEnabled: lidManager.isEnabled,
             closedLidStatus: lidStatus.0,
             closedLidDetail: lidStatus.1,
             closedLidActionRequired: closedLidActionRequired,

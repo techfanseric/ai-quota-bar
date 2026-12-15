@@ -1,5 +1,7 @@
 import Foundation
+import Darwin
 import SQLite3
+import CodexLocalUsageCore
 
 struct CodexLocalSessionActivity: Equatable, Sendable {
     let title: String?
@@ -131,8 +133,8 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
     }
 
     private struct FileIdentity: Equatable {
-        let device: UInt64
-        let inode: UInt64
+        let device: dev_t
+        let inode: ino_t
     }
 
     private struct ParserState {
@@ -187,7 +189,13 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
     private let lock = NSLock()
     private(set) var candidateMetadataDecodeCount = 0
     private var candidateCache: [String: (fingerprint: Int, candidate: Candidate)] = [:]
+    private var database: OpaquePointer?
+    private var databaseIdentity: FileIdentity?
+    private var candidateVersion: Int64?
+    private var lastCandidateCutoff: Int64?
+    private var cachedCandidates: [Candidate] = []
     private var parserStates: [String: ParserState] = [:]
+    private static let fractionalTimestamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private let fractionalDateFormatter: ISO8601DateFormatter
     private let internetDateFormatter: ISO8601DateFormatter
 
@@ -212,6 +220,8 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
         self.fractionalDateFormatter = fractionalDateFormatter
         internetDateFormatter = ISO8601DateFormatter()
     }
+
+    deinit { sqlite3_close(database) }
 
     func snapshot() async -> CodexLocalActivitySnapshot {
         await Task.detached(priority: .utility) { [self] in
@@ -245,10 +255,9 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
             let path = candidate.rolloutURL.path
             livePaths.insert(path)
             var state = parserStates[path] ?? ParserState()
-            updateParserState(
-                &state,
-                for: candidate,
-                now: now)
+            autoreleasepool {
+                updateParserState(&state, for: candidate, now: now)
+            }
             parserStates[path] = state
             statesByThread[candidate.threadID] = state
             if let rootSessionID = state.rootSessionID,
@@ -363,20 +372,32 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
     }
 
     private func recentCandidates(now: Date) -> [Candidate] {
-        var database: OpaquePointer?
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(
-            stateDatabaseURL.path,
-            &database,
-            flags,
-            nil
-        ) == SQLITE_OK, let database else {
-            if let database { sqlite3_close(database) }
+        var info = stat()
+        guard stat(stateDatabaseURL.path, &info) == 0 else {
+            closeDatabase()
             return []
         }
-        defer { sqlite3_close(database) }
-        sqlite3_busy_timeout(database, 250)
-
+        let identity = FileIdentity(device: info.st_dev, inode: info.st_ino)
+        if database == nil || identity != databaseIdentity {
+            closeDatabase()
+            let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+            guard sqlite3_open_v2(stateDatabaseURL.path, &database, flags, nil) == SQLITE_OK else {
+                closeDatabase()
+                return []
+            }
+            databaseIdentity = identity
+            sqlite3_busy_timeout(database, 250)
+        }
+        guard let database else { return [] }
+        // Compare data_version only on the same connection. Every external
+        // commit (including WAL commits) invalidates the row cache. Rollout
+        // contents can change independently and are still checked each poll.
+        let version = Self.dataVersion(database)
+        let cutoff = Int64(now.timeIntervalSince1970 - recentActivityWindow)
+        if let version, version == candidateVersion,
+           let lastCandidateCutoff, cutoff >= lastCandidateCutoff {
+            return cachedCandidates.filter { $0.updatedAt.timeIntervalSince1970 >= Double(cutoff) }
+        }
         let columns = Self.tableColumns(database: database, table: "threads")
         guard columns.contains("id"),
               columns.contains("rollout_path"),
@@ -445,13 +466,14 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
         ) == SQLITE_OK, let statement else { return [] }
         defer { sqlite3_finalize(statement) }
 
-        let cutoff = Int64(now.timeIntervalSince1970 - recentActivityWindow)
         sqlite3_bind_int64(statement, 1, cutoff)
         sqlite3_bind_int(statement, 2, candidateLimit)
 
         var candidates: [Candidate] = []
         var liveIDs = Set<String>()
-        while sqlite3_step(statement) == SQLITE_ROW {
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
+            defer { status = sqlite3_step(statement) }
             guard let idText = sqlite3_column_text(statement, 0),
                   let pathText = sqlite3_column_text(statement, 1) else {
                 continue
@@ -546,8 +568,32 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
             candidateCache[threadID] = (fingerprint, candidate)
             candidates.append(candidate)
         }
-        candidateCache = candidateCache.filter { liveIDs.contains($0.key) }
+        if status == SQLITE_DONE {
+            candidateCache = candidateCache.filter { liveIDs.contains($0.key) }
+            cachedCandidates = candidates
+            candidateVersion = version
+            lastCandidateCutoff = cutoff
+        }
         return candidates
+    }
+
+    private func closeDatabase() {
+        sqlite3_close(database)
+        database = nil
+        databaseIdentity = nil
+        candidateVersion = nil
+        cachedCandidates.removeAll()
+        candidateCache.removeAll()
+    }
+
+    private static func dataVersion(_ database: OpaquePointer) -> Int64? {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, "PRAGMA data_version", -1, &statement, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return sqlite3_column_int64(statement, 0)
     }
 
     private static func safeProjectName(from path: String) -> String? {
@@ -639,17 +685,13 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
         now: Date
     ) {
         let rolloutURL = candidate.rolloutURL
-        guard let attributes = try? FileManager.default.attributesOfItem(
-            atPath: rolloutURL.path),
-              let fileSize = (attributes[.size] as? NSNumber)?.uint64Value,
-              let device = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
-              let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
-        else {
-            // A missing/unreadable file is not evidence of activity.
+        var info = stat()
+        guard stat(rolloutURL.path, &info) == 0, info.st_size >= 0 else {
             state.resetForReplacement(identity: nil)
             return
         }
-        let identity = FileIdentity(device: device, inode: inode)
+        let fileSize = UInt64(info.st_size)
+        let identity = FileIdentity(device: info.st_dev, inode: info.st_ino)
         let wasReplaced = state.identity != identity || fileSize < state.offset
         if wasReplaced {
             state.resetForReplacement(identity: identity)
@@ -682,39 +724,39 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
                     fallbackDate: now)
             }
             try file.seek(toOffset: startOffset)
-            var incoming = Data()
             var remaining = Int(fileSize - startOffset)
+            state.offset = startOffset
             while remaining > 0 {
                 let count = min(rolloutReadChunkBytes, remaining)
-                guard let chunk = try file.read(upToCount: count),
-                      !chunk.isEmpty else { break }
-                incoming.append(chunk)
+                guard let chunk = try autoreleasepool(invoking: { try file.read(upToCount: count) }), !chunk.isEmpty else { break }
+                state.offset += UInt64(chunk.count)
                 remaining -= chunk.count
-            }
-            state.offset = fileSize
-            if dropsLeadingFragment,
-               let newline = incoming.firstIndex(of: 0x0A) {
-                incoming.removeSubrange(...newline)
-            } else if dropsLeadingFragment {
-                incoming.removeAll()
-            }
-            var combined = state.partialLine
-            combined.append(incoming)
-            let endsAtBoundary = combined.last == 0x0A
-            var lines = combined.split(
-                separator: 0x0A,
-                omittingEmptySubsequences: true)
-            if !endsAtBoundary, let last = lines.popLast() {
-                state.partialLine = Data(last)
-            } else {
-                state.partialLine.removeAll(keepingCapacity: true)
-            }
-            for line in lines {
-                parseLine(
-                    Data(line),
-                    for: candidate,
-                    into: &state,
-                    fallbackDate: now)
+                var cursor = chunk.startIndex
+                if dropsLeadingFragment {
+                    guard let newline = chunk.firstLineFeed(from: cursor) else { continue }
+                    cursor = newline + 1
+                    dropsLeadingFragment = false
+                }
+                while cursor < chunk.endIndex {
+                    let newline = chunk.firstLineFeed(from: cursor)
+                    let bytes = chunk[cursor..<(newline ?? chunk.endIndex)]
+                    if state.partialLine.isEmpty, newline != nil {
+                        autoreleasepool {
+                            parseLine(bytes, for: candidate, into: &state, fallbackDate: now)
+                        }
+                    } else {
+                        state.partialLine.append(contentsOf: bytes)
+                        if newline != nil {
+                            let line = state.partialLine
+                            state.partialLine = Data()
+                            autoreleasepool {
+                                parseLine(line, for: candidate, into: &state, fallbackDate: now)
+                            }
+                        }
+                    }
+                    guard let newline else { break }
+                    cursor = newline + 1
+                }
             }
         } catch {
             state.resetForReplacement(identity: identity)
@@ -738,14 +780,15 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
         var line = Data()
         var discardingOversizedLine = false
         var lineStartOffset: UInt64 = 0
+        var chunkStart: UInt64 = 0
 
         while lineStartOffset < boundary,
-              let chunk = try file.read(upToCount: rolloutReadChunkBytes),
+              let chunk = try autoreleasepool(invoking: { try file.read(upToCount: rolloutReadChunkBytes) }),
               !chunk.isEmpty {
+            defer { chunkStart += UInt64(chunk.count) }
             var cursor = chunk.startIndex
             while cursor < chunk.endIndex {
-                let remainder = chunk[cursor...]
-                let newline = remainder.firstIndex(of: 0x0A)
+                let newline = chunk.firstLineFeed(from: cursor)
                 let segmentEnd = newline ?? chunk.endIndex
                 let segment = chunk[cursor..<segmentEnd]
 
@@ -763,21 +806,40 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
                 let bytesConsumed = UInt64(
                     chunk.distance(from: chunk.startIndex, to: newline) + 1)
                 if !discardingOversizedLine {
-                    parseLifecycleBootstrapLine(
-                        line,
-                        for: candidate,
-                        into: &state,
-                        fallbackDate: fallbackDate)
+                    autoreleasepool {
+                        parseLifecycleBootstrapLine(line, for: candidate, into: &state, fallbackDate: fallbackDate)
+                    }
                 }
                 line.removeAll(keepingCapacity: true)
                 discardingOversizedLine = false
-                lineStartOffset = try file.offset() - UInt64(chunk.count)
-                    + bytesConsumed
+                lineStartOffset = chunkStart + bytesConsumed
                 if lineStartOffset >= boundary { return }
                 cursor = chunk.index(after: newline)
             }
         }
     }
+
+    // Codex writes a compact envelope. Only its top-level type and the
+    // event discriminator matter during historical replay. Noncanonical or
+    // escaped envelopes always fall through to the general JSON parser.
+    private static let ignoredBootstrapEnvelope = try! NSRegularExpression(pattern:
+        #"^\{(?:"timestamp":"[0-9TtZz+.:-]+",)?(?:"ordinal":[0-9]+,)?(?:"type":"(?:response_item|turn_context|world_state|token_usage_record|compacted)","payload":|"type":"event_msg","payload":\{"type":"(?!(?:task_started|task_complete|turn_aborted|task_aborted)")[a-z_]+")"#)
+
+    private struct BootstrapRecord: Decodable {
+        let type: String
+        let payload: Payload?
+
+        struct Payload: Decodable {
+            let type: String?
+            enum CodingKeys: String, CodingKey { case type }
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                type = try? container.decode(String.self, forKey: .type)
+            }
+        }
+    }
+
+    private let bootstrapDecoder = JSONDecoder()
 
     private func parseLifecycleBootstrapLine(
         _ data: Data,
@@ -785,25 +847,17 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
         into state: inout ParserState,
         fallbackDate: Date
     ) {
-        guard let root = try? JSONSerialization.jsonObject(with: data)
-            as? [String: Any],
-              let rootType = root["type"] as? String else { return }
-
-        if rootType == "session_meta" {
-            parseLine(
-                data,
-                for: candidate,
-                into: &state,
-                fallbackDate: fallbackDate)
+        let prefix = String(decoding: data.prefix(192), as: UTF8.self)
+        if Self.ignoredBootstrapEnvelope.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) != nil {
             return
         }
-        guard rootType == "event_msg",
-              let payload = root["payload"] as? [String: Any],
-              let eventType = payload["type"] as? String,
-              [
-                  "task_started", "task_complete", "turn_aborted",
-                  "task_aborted",
-              ].contains(eventType) else { return }
+        // The general envelope can put the discriminator after a multi-MB
+        // payload. Decode only the two keys needed to select lifecycle records.
+        guard let record = try? bootstrapDecoder.decode(BootstrapRecord.self, from: data) else { return }
+        if record.type != "session_meta" {
+            guard record.type == "event_msg", let type = record.payload?.type,
+                  ["task_started", "task_complete", "turn_aborted", "task_aborted"].contains(type) else { return }
+        }
         parseLine(
             data,
             for: candidate,
@@ -820,7 +874,7 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
         guard let root = try? JSONSerialization.jsonObject(with: data)
             as? [String: Any],
               let rootType = root["type"] as? String else { return }
-        let date = recordDate(root["timestamp"]) ?? fallbackDate
+        var date: Date { recordDate(root["timestamp"]) ?? fallbackDate }
         if rootType == "compacted" {
             state.resetContentAfterCompaction(at: date)
             return
@@ -1211,12 +1265,15 @@ final class CodexLocalActivityDetector: CodexLocalActivityProviding,
             return Date(timeIntervalSince1970: raw > 10_000_000_000
                 ? raw / 1_000 : raw)
         }
-        return fractionalDateFormatter.date(from: string)
+        return (try? Self.fractionalTimestamp.parse(string))
+            ?? fractionalDateFormatter.date(from: string)
             ?? internetDateFormatter.date(from: string)
     }
 }
 
 enum CodexTaskProgressSanitizer {
+    private static let escapeSequence = try! NSRegularExpression(pattern: #"\x{1B}\[[0-?]*[ -/]*[@-~]"#)
+    private static let whitespace = try! NSRegularExpression(pattern: #"\s+"#)
     private static let rejectedPatterns = [
         #"(?i)\bbearer\s+[a-z0-9._~+/=-]+"#,
         #"(?i)\bsk-[a-z0-9_-]{8,}"#,
@@ -1236,12 +1293,12 @@ enum CodexTaskProgressSanitizer {
         #"(?i)\b(?:ghp_|github_pat_|xox[baprs]-|akia)[a-z0-9_-]{8,}\b"#,
         #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?\b"#,
         #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"#,
-    ]
+    ].map { try! NSRegularExpression(pattern: $0) }
 
     static func sanitize(_ rawText: String) -> String? {
         var text = rawText.precomposedStringWithCanonicalMapping
         text = replacing(
-            #"\x{1B}\[[0-?]*[ -/]*[@-~]"#,
+            escapeSequence,
             in: text,
             with: "")
         let scalars = text.unicodeScalars.filter { scalar in
@@ -1257,7 +1314,7 @@ enum CodexTaskProgressSanitizer {
             return true
         }
         text = String(String.UnicodeScalarView(scalars))
-        text = replacing(#"\s+"#, in: text, with: " ")
+        text = replacing(whitespace, in: text, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         for pattern in rejectedPatterns where matches(pattern, in: text) {
@@ -1271,21 +1328,17 @@ enum CodexTaskProgressSanitizer {
         return text.isEmpty ? nil : text
     }
 
-    private static func matches(_ pattern: String, in text: String) -> Bool {
-        guard let expression = try? NSRegularExpression(pattern: pattern)
-        else { return true }
+    private static func matches(_ expression: NSRegularExpression, in text: String) -> Bool {
         return expression.firstMatch(
             in: text,
             range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     private static func replacing(
-        _ pattern: String,
+        _ expression: NSRegularExpression,
         in text: String,
         with replacement: String
     ) -> String {
-        guard let expression = try? NSRegularExpression(pattern: pattern)
-        else { return "" }
         return expression.stringByReplacingMatches(
             in: text,
             range: NSRange(text.startIndex..., in: text),

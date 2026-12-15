@@ -9,6 +9,7 @@ enum ClashPopoverLayout {
     /// + 3 条 divider。
     static let permissionNoticeHeight: CGFloat = 36
     static let protectionSectionHeight: CGFloat = 193
+    static let closedLidRowHeight: CGFloat = 52
     static let routeSectionHeight: CGFloat = 334
     static let routeListMinimumHeight: CGFloat = 96
     static let connectionListMinimumHeight: CGFloat = 90
@@ -48,6 +49,24 @@ enum ClashPopoverLayout {
 
     static var dividerAllowance: CGFloat { 2 }
 
+    static func protectionHeight(showsClosedLid: Bool) -> CGFloat {
+        protectionSectionHeight - (showsClosedLid ? 0 : closedLidRowHeight + 1)
+    }
+
+    @MainActor
+    static func accountsContentHeight(for store: CodexAuthAccountStore) -> CGFloat {
+        if store.isMagpieAccountSwitchingManaged {
+            // Allow room for the two-line note plus each identity. Wrapped names
+            // and longer inventories can scroll inside the allocated section.
+            return accountsSectionMinimumHeight + CGFloat(store.rememberedAccountCount ?? 0) * 24
+        }
+        return accountsContentHeight(
+            stashCount: store.stashedAccounts.count,
+            legacyCount: store.legacyBackupFileNames.count,
+            hasPending: store.pendingRequest != nil,
+            hasStatus: store.statusMessage != nil)
+    }
+
     /// 账号分区自然高：chrome（标题行等）+ 当前账号行 + 备份行 + 横幅
     /// + 登录入口 + 状态行。不设上限——超出屏幕的部分由
     /// resolveSectionHeights 压缩，分区内部滚动兜底。
@@ -80,20 +99,26 @@ enum ClashPopoverLayout {
         accountsCollapsed: Bool,
         accountsContentHeight: CGFloat,
         showsPermissionNotice: Bool = false,
+        showsClosedLid: Bool = true,
+        showsRememberedAccounts: Bool = false,
         maximumHeight: CGFloat?
     ) -> (accounts: CGFloat, connections: CGFloat) {
         let routes = routesCollapsed ? collapsedSectionHeight : routeSectionHeight
-        let fixed = (showsPermissionNotice ? permissionNoticeHeight : 0) + protectionSectionHeight + routes + dividerAllowance * 3
+        let fixed = (showsPermissionNotice ? permissionNoticeHeight : 0)
+            + protectionHeight(showsClosedLid: showsClosedLid) + routes + dividerAllowance * 3
         let naturalAccounts = accountsCollapsed
             ? collapsedSectionHeight
             : max(accountsSectionMinimumHeight, accountsContentHeight)
+        // Keep a usable scroll viewport when the user opens the saved list.
+        let accountsFloor = showsRememberedAccounts
+            ? min(naturalAccounts, 128) : collapsedSectionHeight
 
         // 账号分区在屏幕约束下的让位：上限 = 屏幕余量 − 为 connections 预留的高度。
         // 收起态 naturalAccounts 已是标题行高度，min 之后自然不会被压缩。
         func cappedAccounts(reserving: CGFloat) -> CGFloat {
             guard let maximumHeight else { return naturalAccounts }
             let cap = max(
-                accountsSectionMinimumHeight,
+                max(accountsSectionMinimumHeight, accountsFloor),
                 maximumHeight - fixed - reserving)
             return min(naturalAccounts, cap)
         }
@@ -128,7 +153,7 @@ enum ClashPopoverLayout {
         // 第三档：账号压到只剩标题行，chrome 是底线。
         let headerAccounts = min(
             naturalAccounts,
-            max(collapsedSectionHeight,
+            max(accountsFloor,
                 maximumHeight! - fixed - connectionsChromeHeight))
         let headerConnections = max(
             connectionsChromeHeight,
@@ -142,6 +167,8 @@ enum ClashPopoverLayout {
         accountsCollapsed: Bool = false,
         accountsContentHeight: CGFloat = 100,
         showsPermissionNotice: Bool = false,
+        showsClosedLid: Bool = true,
+        showsRememberedAccounts: Bool = false,
         maximumHeight: CGFloat? = nil
     ) -> CGFloat {
         let sections = resolveSectionHeights(
@@ -150,8 +177,11 @@ enum ClashPopoverLayout {
             accountsCollapsed: accountsCollapsed,
             accountsContentHeight: accountsContentHeight,
             showsPermissionNotice: showsPermissionNotice,
+            showsClosedLid: showsClosedLid,
+            showsRememberedAccounts: showsRememberedAccounts,
             maximumHeight: maximumHeight)
-        return (showsPermissionNotice ? permissionNoticeHeight : 0) + protectionSectionHeight
+        return (showsPermissionNotice ? permissionNoticeHeight : 0)
+            + protectionHeight(showsClosedLid: showsClosedLid)
             + (routesCollapsed ? collapsedSectionHeight : routeSectionHeight)
             + sections.accounts + sections.connections
             + dividerAllowance * 3
@@ -174,20 +204,20 @@ struct ClashPopoverView: View {
     var body: some View {
         let routesCollapsed = displayStore.isRoutesCollapsed
         let connectionsCollapsed = displayStore.isConnectionsCollapsed
-        let accountsCollapsed = displayStore.isAccountsCollapsed
-        let naturalAccountsHeight = ClashPopoverLayout.accountsContentHeight(
-            stashCount: accountStore.stashedAccounts.count,
-            legacyCount: accountStore.legacyBackupFileNames.count,
-            hasPending: accountStore.pendingRequest != nil,
-            hasStatus: accountStore.statusMessage != nil)
+        let magpieManaged = accountStore.isMagpieAccountSwitchingManaged
+        let accountsCollapsed = displayStore.accountsCollapsed(magpieManaged: magpieManaged)
+        let showsRememberedAccounts = magpieManaged && !accountsCollapsed
+        let naturalAccountsHeight = ClashPopoverLayout.accountsContentHeight(for: accountStore)
         let sections = ClashPopoverLayout.resolveSectionHeights(
             routesCollapsed: routesCollapsed,
             connectionsCollapsed: connectionsCollapsed,
             accountsCollapsed: accountsCollapsed,
             accountsContentHeight: naturalAccountsHeight,
             showsPermissionNotice: showsPermissionNotice,
+            showsClosedLid: sleepProtectionCoordinator.closedLidModeManager.isSupported,
+            showsRememberedAccounts: showsRememberedAccounts,
             maximumHeight: displayStore.panelMaximumHeight)
-        VStack(spacing: 0) {
+        let content = VStack(spacing: 0) {
             if showsPermissionNotice {
                 AccessibilityMenuNotice(chinese: routeViewModel.language == .simplifiedChinese,
                                         brightnessEnabled: PointerBrightnessController.shared.enabled) {
@@ -209,8 +239,9 @@ struct ClashPopoverView: View {
                 store: accountStore,
                 isCollapsed: accountsCollapsed,
                 onToggleCollapse: {
-                    displayStore.toggle(.accounts)
-                }
+                    displayStore.toggleAccounts(magpieManaged: magpieManaged)
+                },
+                language: routeViewModel.language
             )
             .frame(height: sections.accounts)
 
@@ -239,15 +270,26 @@ struct ClashPopoverView: View {
             )
             .frame(height: sections.connections)
         }
-        .frame(
-            width: ClashPopoverLayout.width,
-            height: ClashPopoverLayout.panelHeight(
-                routesCollapsed: routesCollapsed,
-                connectionsCollapsed: connectionsCollapsed,
-                accountsCollapsed: accountsCollapsed,
-                accountsContentHeight: naturalAccountsHeight,
-                showsPermissionNotice: showsPermissionNotice,
-                maximumHeight: displayStore.panelMaximumHeight))
+        let height = ClashPopoverLayout.panelHeight(
+            routesCollapsed: routesCollapsed,
+            connectionsCollapsed: connectionsCollapsed,
+            accountsCollapsed: accountsCollapsed,
+            accountsContentHeight: naturalAccountsHeight,
+            showsPermissionNotice: showsPermissionNotice,
+            showsClosedLid: sleepProtectionCoordinator.closedLidModeManager.isSupported,
+            showsRememberedAccounts: showsRememberedAccounts,
+            maximumHeight: displayStore.panelMaximumHeight)
+        Group {
+            if showsRememberedAccounts, let maximum = displayStore.panelMaximumHeight, height > maximum {
+                ScrollView(.vertical) {
+                    content.frame(height: height)
+                }
+                .frame(height: maximum)
+            } else {
+                content.frame(height: height)
+            }
+        }
+        .frame(width: ClashPopoverLayout.width)
         .background(Color(nsColor: .windowBackgroundColor))
         .onDisappear {
             connectionViewModel.endLiveUpdates()

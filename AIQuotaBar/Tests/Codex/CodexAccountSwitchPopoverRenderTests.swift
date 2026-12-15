@@ -35,6 +35,40 @@ final class CodexAccountSwitchPopoverRenderTests: XCTestCase {
             to: outputDirectory,
             masked: true)
 
+        try """
+        model_provider = "magpie"
+        [model_providers.magpie]
+        base_url = "http://127.0.0.1:3425/v1"
+        """.write(
+            to: normalStore.authURLForTesting.deletingLastPathComponent().appendingPathComponent("config.toml"),
+            atomically: true, encoding: .utf8)
+        normalStore.refresh()
+        XCTAssertTrue(normalStore.isMagpieAccountSwitchingManaged)
+        XCTAssertEqual(normalStore.rememberedAccountCount, 4)
+        XCTAssertGreaterThan(ClashPopoverLayout.accountsContentHeight(for: normalStore),
+                             ClashPopoverLayout.accountsSectionMinimumHeight)
+        // Leave an archived-only identity and a long email that must wrap in
+        // the real 296 pt panel. All inputs live in this fixture's temporary home.
+        try Self.writeLoginFixture(
+            email: "a-deliberately-long-account-name-for-this-menu@example.test",
+            accountID: "long-address", to: normalStore.authURLForTesting)
+        normalStore.refresh()
+        XCTAssertEqual(normalStore.rememberedAccountCount, 5)
+        for language in AppLanguage.allCases {
+            for collapsed in [false, true] {
+                let state = collapsed ? "collapsed" : "expanded"
+                try render(
+                    CodexAccountSwitchPopoverView(
+                        store: normalStore, isCollapsed: collapsed, onToggleCollapse: {},
+                        language: language),
+                    name: "accounts-magpie-\(language.rawValue)-\(state)",
+                    to: outputDirectory)
+            }
+        }
+        try render(
+            CodexAccountSwitchPopoverView(store: normalStore, isCollapsed: false, onToggleCollapse: {}),
+            name: "accounts-magpie-masked", to: outputDirectory, masked: true)
+
         // 状态二：切换被守卫挂起（桌面版 + CLI 都在运行，手动模式）。
         let pendingDefaultsSuite = "CodexAccountRenderManual.\(UUID())"
         let pendingDefaults = try XCTUnwrap(UserDefaults(suiteName: pendingDefaultsSuite))
@@ -122,7 +156,7 @@ final class CodexAccountSwitchPopoverRenderTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
         try Self.writeLoginFixture(
-            email: "wangyang815@gmail.com", accountID: "account-current",
+            email: "current@example.test", accountID: "account-current",
             to: root.appendingPathComponent("auth.json"))
         for (index, email) in stashEmails.enumerated() {
             try Self.writeLoginFixture(
@@ -132,7 +166,7 @@ final class CodexAccountSwitchPopoverRenderTests: XCTestCase {
         }
         if legacy {
             try Self.writeLoginFixture(
-                email: "marvaggarrett@gmail.com", accountID: "account-legacy",
+                email: "legacy@example.test", accountID: "account-legacy",
                 to: root.appendingPathComponent("auth yzx.json"))
         }
         let desktopFlag = desktopRunning
@@ -202,13 +236,9 @@ final class CodexAccountSwitchPopoverRenderTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(masked, forKey: MenuAccountPrivacy.storageKey)
         let width = ClashPopoverLayout.width
-        let height = max(
-            ClashPopoverLayout.accountsSectionMinimumHeight,
-            ClashPopoverLayout.accountsContentHeight(
-                stashCount: view.store.stashedAccounts.count,
-                legacyCount: view.store.legacyBackupFileNames.count,
-                hasPending: view.store.pendingRequest != nil,
-                hasStatus: view.store.statusMessage != nil))
+        let height = view.isCollapsed
+            ? ClashPopoverLayout.collapsedSectionHeight
+            : ClashPopoverLayout.accountsContentHeight(for: view.store)
         let hostingView = NSHostingView(
             rootView: view.defaultAppStorage(defaults).frame(width: width, height: height))
         hostingView.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))

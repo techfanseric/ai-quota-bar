@@ -23,7 +23,7 @@ final class CodexProtectionPopoverTests: XCTestCase {
             localActivityProvider: nil,
             closedLidModeManager: ClosedLidModeManager(
                 defaults: defaults,
-                bundle: .main
+                isSupported: true
             ),
             workspaceNotificationCenter: NotificationCenter()
         )

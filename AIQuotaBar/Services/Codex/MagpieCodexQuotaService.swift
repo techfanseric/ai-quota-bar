@@ -14,8 +14,18 @@ protocol MagpieCodexQuotaProviding: Sendable {
 /// handled here.
 actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
     private let configURL: URL
+    private var configReader = MagpieModelActivityDetector.ConfigurationReader(selectedOnly: false)
     private let session: URLSession
     private let redirectGuard = NoRedirects()
+    private static let timestampWithFraction = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let timestampWithoutFraction = Date.ISO8601FormatStyle()
+    private static let resetFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter
+    }()
 
     init(configURL: URL? = nil, session: URLSession? = nil) {
         let home = ProcessInfo.processInfo.environment["CODEX_HOME"].map {
@@ -49,11 +59,7 @@ actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
     }
 
     private func fetchUsage(cachedOnly: Bool) async throws -> UsageData? {
-        guard let configData = try? Data(contentsOf: configURL),
-              configData.count <= 1 << 20,
-              let config = String(data: configData, encoding: .utf8),
-              let endpoint = MagpieModelActivityDetector.endpoint(in: config)
-        else { return nil }
+        guard let endpoint = try? configReader.read(configURL) else { return nil }
 
         let root = endpoint.url
         var url = root.appendingPathComponent("v1/magpie/quotas")
@@ -279,7 +285,7 @@ actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
         let resetsAt = parseDate(window.resetsAt)
         let name = displayName(for: window.name)
         let duration = windowDuration(for: name)
-        let startTime = resetsAt.map { $0.addingTimeInterval(-duration) }
+        let startTime = duration > 0 ? resetsAt.map { $0.addingTimeInterval(-duration) } : nil
         return ModelUsageData(
             provider: .codex,
             accountName: accountName,
@@ -338,11 +344,7 @@ actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
             parts.insert(display, at: 0)
         }
         if let resetsAt {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
-            formatter.dateFormat = "MM/dd HH:mm"
-            parts.append("resets \(formatter.string(from: resetsAt))")
+            parts.append("resets \(resetFormatter.string(from: resetsAt))")
         }
         return parts.joined(separator: " · ")
     }
@@ -357,6 +359,7 @@ actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
     private static func windowDuration(for name: String) -> TimeInterval {
         if name == "Weekly" { return 7 * 24 * 3600 }
         if name == "5h" { return 5 * 3600 }
+        if name == "30 days" { return 30 * 24 * 3600 }
         return 0
     }
 
@@ -371,11 +374,7 @@ actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
 
     private static func parseDate(_ raw: String?) -> Date? {
         guard let raw else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: raw) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: raw)
+        return (try? timestampWithFraction.parse(raw)) ?? (try? timestampWithoutFraction.parse(raw))
     }
 
     private struct Quota: Decodable {
@@ -412,18 +411,10 @@ actor MagpieCodexQuotaService: MagpieCodexQuotaProviding {
     }
 
     private static func decodeCards(from data: Data) throws -> [Quota] {
-        let object = try JSONSerialization.jsonObject(with: data)
-        guard let object = object as? [String: Any],
-              let rows = object["data"] as? [[String: Any]] else {
-            throw ReadError.invalidResponse
-        }
-        let decoder = JSONDecoder()
-        return try rows.enumerated().map { index, row in
-            let cardData = try JSONSerialization.data(withJSONObject: row)
-            var card = try decoder.decode(Quota.self, from: cardData)
-            card.index = index
-            return card
-        }
+        struct Report: Decodable { let data: [Quota] }
+        var cards = try JSONDecoder().decode(Report.self, from: data).data
+        for index in cards.indices { cards[index].index = index }
+        return cards
     }
 
     private enum ReadError: Error {

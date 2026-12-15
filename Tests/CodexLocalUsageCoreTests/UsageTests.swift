@@ -223,6 +223,63 @@ final class UsageTests: XCTestCase {
         XCTAssertEqual(sent.confirmedRecords, 1); XCTAssertEqual(sent.pendingRecords, 0)
     }
 
+    func testRolloutCheckpointVerifiesPrefixAndKeepsCumulativeState() throws {
+        let file = try temp().appendingPathComponent("rollout.jsonl")
+        let a = token(counter(100), last: nil)
+        let b = token(counter(150, output: 15), last: nil, time: "2026-09-01T00:00:03Z")
+        let prefix = [meta(), context("a"), a].joined(separator: "\n") + "\n"
+        try Data(prefix.utf8).write(to: file)
+        let first = try UsageParser.parse(url: file, previous: nil)
+        let noise = #"{"timestamp":"2026-09-01T00:01:00Z","type":"response_item","payload":{"text":"irrelevant"}}"#
+        try Data((prefix + noise + "\n").utf8).write(to: file)
+        let second = try UsageParser.parse(url: file, previous: first.checkpoint)
+        XCTAssertTrue(second.unchangedUsage)
+        try Data((prefix + noise + "\n" + b + "\n").utf8).write(to: file)
+        let third = try UsageParser.parse(url: file, previous: second.checkpoint)
+        XCTAssertFalse(third.unchangedUsage)
+        XCTAssertEqual(third.file, UsageParser.parse(lines: [meta(), context("a"), a, noise, b]))
+        let rewritten = [meta("new"), context("b"), a, noise, b, noise]
+        try Data((rewritten.joined(separator: "\n") + "\n").utf8).write(to: file)
+        let fourth = try UsageParser.parse(url: file, previous: third.checkpoint)
+        XCTAssertEqual(fourth.file, UsageParser.parse(lines: rewritten))
+    }
+
+    func testLargeIgnoredRecordDoesNotHideFollowingUsageAndRecognizesIncompleteTail() throws {
+        let file = try temp().appendingPathComponent("rollout.jsonl")
+        let prefix = #"{"timestamp":"2026-09-01T00:00:00Z","ordinal":17,"type":"response_item","payload":{"text":""#
+        let body = prefix + String(repeating: "x", count: 2_100_000)
+        let valid = body + #""}}"#
+        try Data(valid.utf8).write(to: file)
+        XCTAssertFalse(try UsageParser.parse(url: file).incomplete)
+        try Data((body + #""}"#).utf8).write(to: file)
+        XCTAssertTrue(try UsageParser.parse(url: file).incomplete)
+        let lines = [meta(), valid, token(counter(100), last: counter(100))]
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file)
+        XCTAssertEqual(try UsageParser.parse(url: file).records.count, 1)
+    }
+
+    func testVisibleWindowMergesLateEventsAndInvalidatesAfterPruneAndExternalWrite() async throws {
+        let dir = try temp(), url = dir.appendingPathComponent("usage.sqlite")
+        let store = try UsageStore(url: url)
+        func event(_ day: Int, _ id: String) -> LocalUsageEvent {
+            LocalUsageEvent(id: id, occurredAt: "2026-09-0" + String(day) + "T00:00:00.000Z",
+                model: "m", tokens: UsageTokens(input: 1))
+        }
+        let day2 = UsageTime.parse("2026-09-02T00:00:00Z")!
+        try await store.insert([event(3, "b")])
+        _ = try await store.scan(root: dir, eventsSince: day2)
+        try await store.insert([event(2, "late"), event(3, "a"), event(1, "old"), event(4, "d")])
+        let merged = try await store.scan(root: dir, eventsSince: day2)
+        XCTAssertEqual(merged.events.map(\.id), ["late", "a", "b", "d"])
+        try await store.pruneExpendable(olderThan: UsageTime.parse("2026-09-03T00:00:00Z")!)
+        let pruned = try await store.scan(root: dir, eventsSince: day2)
+        XCTAssertEqual(pruned.events.map(\.id), ["a", "b", "d"])
+        let other = try UsageStore(url: url)
+        try await other.insert([event(2, "external")])
+        let external = try await store.scan(root: dir, eventsSince: day2)
+        XCTAssertEqual(external.events.map(\.id), ["external", "a", "b", "d"])
+    }
+
     func testClientRejectsUnsafeEndpoints() {
         XCTAssertThrowsError(try UsageClient(endpoint: "http://example.com", token: "fixture"))
         XCTAssertThrowsError(try UsageClient(endpoint: "https://user:pass@example.com", token: "fixture"))

@@ -56,9 +56,7 @@ enum QuotaSymbolRenderer {
                 NSBezierPath(roundedRect: NSRect(x: 88.5, y: 157.5, width: 190, height: 52), xRadius: 26, yRadius: 26).fill()
                 return
             }
-            // 「正在被用」标记：多个 C 环的字母一样，位置是用户唯一能用来
-            // 区分它们的线索，但位置也会随负载波动而变 —— 一枚实心点给出
-            // 第二个不依赖位置的通道：哪个是当前活跃的账号。
+            // 实心点代表在途请求，环的亮度另行表示预测。
             if isAccountActive {
                 drawActiveAccountDot(color: activeForeground)
             }

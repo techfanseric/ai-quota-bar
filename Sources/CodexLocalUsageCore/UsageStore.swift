@@ -9,6 +9,8 @@ public actor UsageStore {
     private var lastEventWindow: String?
     private var eventsRevision = 0
     private var loadedRevision = -1
+    private var loadedRowID: Int64 = 0
+    private var lastDataVersion: String?
     private var catalogLoaded = false
     private struct FileEntry {
         let stamp: String
@@ -19,6 +21,21 @@ public actor UsageStore {
     }
     private var catalog: [String: FileEntry] = [:]
     private var deferredSessions = Set<String>()
+    // Only recently changed logs need resume state. Cap both files and retained records.
+    private var checkpoints: [String: (stamp: String, parser: UsageParser.Checkpoint)] = [:]
+    private var checkpointOrder: [String] = []
+
+    private func remember(_ checkpoint: UsageParser.Checkpoint?, path: String, stamp: String) {
+        checkpointOrder.removeAll { $0 == path }
+        checkpoints.removeValue(forKey: path)
+        guard let checkpoint, checkpoint.records <= 12_000 else { return }
+        checkpoints[path] = (stamp, checkpoint)
+        checkpointOrder.append(path)
+        while checkpoints.count > 32 || checkpoints.values.reduce(0, { $0 + $1.parser.records }) > 24_000 {
+            checkpoints.removeValue(forKey: checkpointOrder.removeFirst())
+        }
+    }
+
     public init(url: URL) throws {
         databaseURL = url
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -57,6 +74,7 @@ public actor UsageStore {
         }
         let needsInitialResolution = try loadCatalog()
         var changed: [String: ParsedUsageFile] = [:]
+        var restamped: [String: String] = [:]
         var nextCatalog = catalog
         var paths = Set<String>()
         var readErrors = 0
@@ -82,8 +100,13 @@ public actor UsageStore {
                         sourceLogBytes += Int64(attr.fileSize ?? 0)
                         let stamp = "v2:\(attr.fileSize ?? 0):\(attr.contentModificationDate?.timeIntervalSince1970 ?? 0)"
                         if catalog[file.path]?.stamp != stamp {
-                            let parsed = try UsageParser.parse(url: file)
-                            changed[file.path] = parsed
+                            let cached = checkpoints[file.path]
+                            let prior = cached?.stamp == catalog[file.path]?.stamp ? cached?.parser : nil
+                            let result = try UsageParser.parse(url: file, previous: prior)
+                            let parsed = result.file
+                            if result.unchangedUsage { restamped[file.path] = stamp }
+                            else { changed[file.path] = parsed }
+                            remember(result.checkpoint, path: file.path, stamp: stamp)
                             nextCatalog[file.path] = FileEntry(stamp: stamp, session: parsed.sessionID,
                                 parent: parsed.parentID, issues: parsed.issues, incomplete: parsed.incomplete)
                         }
@@ -93,7 +116,10 @@ public actor UsageStore {
         }
         // An inaccessible directory is not evidence that its history disappeared.
         let removed = readErrors == 0 ? Set(catalog.keys).subtracting(paths) : []
-        for path in removed { nextCatalog.removeValue(forKey: path) }
+        for path in removed {
+            nextCatalog.removeValue(forKey: path)
+            remember(nil, path: path, stamp: "")
+        }
         var affected = Set(changed.keys.compactMap { nextCatalog[$0]?.session })
         affected.formUnion(changed.keys.compactMap { catalog[$0]?.session })
         affected.formUnion(removed.compactMap { catalog[$0]?.session })
@@ -141,6 +167,10 @@ public actor UsageStore {
                 try run("INSERT OR REPLACE INTO parsed_file_headers(path,stamp,session,parent,issues,incomplete) VALUES(?,?,?,?,?,?)",
                     [path, entry.stamp, entry.session, entry.parent, String(entry.issues), entry.incomplete ? "1" : "0"])
             }
+            for (path, stamp) in restamped {
+                try run("UPDATE parsed_file_headers SET stamp=? WHERE path=?", [stamp, path])
+                try run("UPDATE parsed_files SET stamp=? WHERE path=?", [stamp, path])
+            }
             for path in removed {
                 try run("DELETE FROM parsed_files WHERE path=?", [path])
                 try run("DELETE FROM parsed_file_headers WHERE path=?", [path])
@@ -151,15 +181,35 @@ public actor UsageStore {
         } catch { try? Self.exec(db, "ROLLBACK"); throw error }
         catalog = nextCatalog; deferredSessions = nextDeferred
         let window = UsageTime.string(eventsSince)
+        // Another connection (for example the audit CLI) can change or prune events.
+        // A new read transaction pins the high-water rowid and rows to the same snapshot.
         let visibleEvents: [LocalUsageEvent]
-        if let previous = lastScan, loadedRevision == eventsRevision, lastEventWindow == window {
-            visibleEvents = previous.events
-        } else {
-            visibleEvents = try events(since: eventsSince)
+        try Self.exec(db, "BEGIN")
+        do {
+            let version = try rows("PRAGMA data_version").first?.first
+            if let lastDataVersion, version != lastDataVersion {
+                lastEventWindow = nil
+                eventsRevision += 1
+            }
+            if let previous = lastScan, lastEventWindow == window {
+                if loadedRevision == eventsRevision { visibleEvents = previous.events }
+                else {
+                    let added = try readEvents(
+                        "SELECT body FROM usage_events NOT INDEXED WHERE rowid>? AND occurred_at>=? ORDER BY occurred_at,id",
+                        [String(loadedRowID), window])
+                    visibleEvents = Self.mergeVisible(previous.events, added)
+                }
+            } else {
+                visibleEvents = try events(since: eventsSince)
+            }
+            let highWater = Int64(try rows("SELECT MAX(rowid) FROM usage_events").first?.first ?? "") ?? 0
+            try Self.exec(db, "COMMIT")
+            loadedRowID = highWater
             loadedRevision = eventsRevision
             lastEventWindow = window
-        }
-        let scan = Scan(revision: eventsRevision, sourceLogBytes: sourceLogBytes, parsedFileCount: changed.count, resolvedFileCount: parsed.count,
+            lastDataVersion = version
+        } catch { try? Self.exec(db, "ROLLBACK"); throw error }
+        let scan = Scan(revision: eventsRevision, sourceLogBytes: sourceLogBytes, parsedFileCount: changed.count + restamped.count, resolvedFileCount: parsed.count,
             files: paths.count, deferred: deferredSessions.count,
             issues: nextCatalog.values.reduce(readErrors) { $0 + $1.issues },
             incomplete: nextCatalog.values.filter(\.incomplete).count, events: visibleEvents)
@@ -225,7 +275,29 @@ public actor UsageStore {
         return try JSONDecoder().decode(UsageAccountTimeline.self, from: Data(value.utf8))
     }
     public func events(since: Date = .distantPast) throws -> [LocalUsageEvent] {
-        let s = try statement("SELECT body FROM usage_events WHERE occurred_at>=? ORDER BY occurred_at,id", [UsageTime.string(since)])
+        try readEvents("SELECT body FROM usage_events WHERE occurred_at>=? ORDER BY occurred_at,id", [UsageTime.string(since)])
+    }
+
+    private static func mergeVisible(_ prior: [LocalUsageEvent], _ additions: [LocalUsageEvent]) -> [LocalUsageEvent] {
+        guard let first = additions.first else { return prior }
+        func precedes(_ lhs: LocalUsageEvent, _ rhs: LocalUsageEvent) -> Bool {
+            (lhs.occurredAt, lhs.id) < (rhs.occurredAt, rhs.id)
+        }
+        if let last = prior.last, precedes(last, first) { return prior + additions }
+        // Late uploads and newly discovered archives may land inside the visible history.
+        var merged: [LocalUsageEvent] = []
+        merged.reserveCapacity(prior.count + additions.count)
+        var i = 0
+        for added in additions {
+            while i < prior.count, precedes(prior[i], added) { merged.append(prior[i]); i += 1 }
+            merged.append(added)
+        }
+        merged.append(contentsOf: prior[i...])
+        return merged
+    }
+
+    private func readEvents(_ query: String, _ arguments: [String?]) throws -> [LocalUsageEvent] {
+        let s = try statement(query, arguments)
         defer { sqlite3_finalize(s) }
         var result: [LocalUsageEvent] = []
         let decoder = JSONDecoder()
@@ -255,21 +327,30 @@ public actor UsageStore {
         func bytes(_ suffix: String) -> Int64 {
             (try? FileManager.default.attributesOfItem(atPath: databaseURL.path + suffix)[.size] as? NSNumber)?.int64Value ?? 0
         }
-        let counts = try rows("SELECT binding IS NULL,delivery,COUNT(*) FROM usage_events GROUP BY binding IS NULL,delivery")
+        // Match the existing covering index's grouping order. All three statistics
+        // come from one snapshot without sorting or walking unrelated table rows.
+        let counts = try rows("""
+            SELECT binding IS NULL, delivery, COUNT(*), MIN(occurred_at), MAX(occurred_at)
+            FROM usage_events GROUP BY binding, delivery
+            """)
         var total = 0, local = 0, sent = 0, pending = 0, rejected = 0
+        var oldestPending: String?
+        var latestConfirmed: String?
         for row in counts {
-            let count = Int(row[2]) ?? 0; total += count
+            let count = Int(row[2]) ?? 0
+            total += count
             if row[0] == "1" { local += count }
-            else if row[1] == "sent" { sent += count }
-            else if row[1] == "pending" { pending += count }
-            else if row[1] == "rejected" { rejected += count }
+            else if row[1] == "sent" {
+                sent += count
+                latestConfirmed = max(latestConfirmed ?? row[4], row[4])
+            } else if row[1] == "pending" {
+                pending += count
+                oldestPending = min(oldestPending ?? row[3], row[3])
+            } else if row[1] == "rejected" { rejected += count }
         }
-        let pendingAt = try rows("SELECT MIN(occurred_at) FROM usage_events WHERE binding IS NOT NULL AND delivery='pending'").first?.first
-        let confirmedAt = try rows("SELECT MAX(occurred_at) FROM usage_events WHERE binding IS NOT NULL AND delivery='sent'").first?.first
         return StorageStats(databaseBytes: bytes(""), journalBytes: bytes("-wal"), sharedMemoryBytes: bytes("-shm"),
             totalRecords: total, localOnlyRecords: local, confirmedRecords: sent, pendingRecords: pending,
-            rejectedRecords: rejected, oldestPendingAt: pendingAt?.isEmpty == false ? pendingAt : nil,
-            latestConfirmedEventAt: confirmedAt?.isEmpty == false ? confirmedAt : nil)
+            rejectedRecords: rejected, oldestPendingAt: oldestPending, latestConfirmedEventAt: latestConfirmed)
     }
 
     public func confirmedEvents(binding: String) throws -> [LocalUsageEvent] {
@@ -310,7 +391,9 @@ public actor UsageStore {
     @discardableResult
     public func pruneExpendable(olderThan cutoff: Date) throws -> Int {
         try run("DELETE FROM usage_events WHERE occurred_at<? AND (delivery='sent' OR binding IS NULL)", [UsageTime.string(cutoff)])
-        return Int(sqlite3_changes(db))
+        let removed = Int(sqlite3_changes(db))
+        if removed > 0 { lastEventWindow = nil; eventsRevision += 1 }
+        return removed
     }
 
     /// Runs a full VACUUM only when the freelist alone exceeds
@@ -324,6 +407,8 @@ public actor UsageStore {
         let pageSize = Int64(try rows("PRAGMA page_size").first?.first ?? "0") ?? 0
         guard freePages * pageSize >= minimumFreeBytes else { return false }
         try Self.exec(db, "VACUUM")
+        // A VACUUM may renumber implicit rowids. Reestablish the high-water mark.
+        lastEventWindow = nil
         return true
     }
 

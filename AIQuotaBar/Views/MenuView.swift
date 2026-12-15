@@ -11,6 +11,7 @@ struct MenuView: View {
     @State private var hoveredTooltipID: String?
     @Bindable var viewModel: UsageViewModel
     @Bindable var presentationSizing: MenuPresentationSizing
+    var activeTaskCount: (UsageProvider) -> Int = { _ in 0 }
     var onOpenSettings: () -> Void
     var onLayoutChange: () -> Void = {}
     var onViewResetSource: (URL) -> Void = { NSWorkspace.shared.open($0) }
@@ -100,13 +101,14 @@ struct MenuView: View {
                 .padding(.horizontal, 4)
                 .padding(.bottom, 8)
 
-                ForEach(Array(sections.enumerated()), id: \.offset) { _, data in
+                ForEach(sections, id: \.provider) { data in
                     ProviderModelsSection(
                         data: data,
                         language: language,
                         warningThreshold: viewModel.effectiveWarningThreshold,
                         samples: viewModel.samples(for:),
                         viewModel: viewModel,
+                        activeTaskCount: activeTaskCount(data.provider),
                         isCollapsed: viewModel.isProviderCollapsed(data.provider),
                         onToggleCollapse: {
                             viewModel.toggleProviderCollapsed(data.provider)
@@ -357,6 +359,22 @@ private struct MenuPlaceholderCard: View {
     }
 }
 
+private struct MenuActivityBadge: View {
+    let activity: MenuActivityCount
+    let language: AppLanguage
+
+    var body: some View {
+        Text(activity.label(language))
+            .font(.system(size: 9, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(.blue)
+            .padding(.horizontal, 4)
+            .background(.blue.opacity(0.12), in: Capsule())
+            .fixedSize()
+            .accessibilityLabel(activity.description(language))
+    }
+}
+
 private struct ProviderModelsSection: View {
     @AppStorage(MenuAccountPrivacy.storageKey) private var masksMenuAccounts = false
     let data: UsageData
@@ -364,15 +382,13 @@ private struct ProviderModelsSection: View {
     let warningThreshold: Double
     let samples: (ModelUsageData) -> [ModelQuotaSample]
     let viewModel: UsageViewModel
+    let activeTaskCount: Int
     let isCollapsed: Bool
     let onToggleCollapse: () -> Void
     let onLayoutChange: () -> Void
 
     @State private var showsFullQuotaModels = false
     @State private var showsExhaustedModels = false
-    /// 账号分组折叠状态的用户覆盖；未覆盖时默认「当前账号展开、其余收起」，
-    /// 切换登录账号后清空，让默认规则对新账号重新生效。
-    @State private var accountCollapseOverrides: [String: Bool] = [:]
     /// 本 section 内当前悬停的行。整个 section 一个就够：鼠标同时只可能在
     /// 一行上，而每行各自一份 @State 是做不到的（这些行都是本 View 的方法返回值，
     /// 共享同一份状态存储）。
@@ -430,13 +446,18 @@ private struct ProviderModelsSection: View {
 
         return named
             .map { accountName, models in
-                AccountModelGroup(accountName: accountName, models: sortedMenuModels(models))
+                let key = data.provider == .codex
+                    ? models.compactMap(\.accountKey).first { !$0.isEmpty }
+                        ?? viewModel.codexMenuAccountKey(accountName)
+                    : ""
+                return AccountModelGroup(accountName: accountName, key: key, models: sortedMenuModels(models))
             }
             .sorted { isAccountGroup($0, orderedBefore: $1) }
     }
 
     private struct AccountModelGroup {
         let accountName: String?
+        let key: String
         let models: [ModelUsageData]
     }
 
@@ -530,10 +551,8 @@ private struct ProviderModelsSection: View {
         let currentUsage = CodexLocalUsageModel.shared
         let currentName = currentUsage.currentAccountID.flatMap { currentUsage.accountLabels[$0] }
         let originalGroups = groupedVisibleModels
-        let currentIndex = data.provider == .codex ? originalGroups.firstIndex {
-            guard let name = currentName, let account = $0.accountName else { return false }
-            return name.caseInsensitiveCompare(account) == .orderedSame
-        } : nil
+        let currentKey = data.provider == .codex ? viewModel.codexMenuAccountKey(currentName) : ""
+        let currentIndex = currentKey.isEmpty ? nil : originalGroups.firstIndex { $0.key == currentKey }
         let groups = currentIndex.map { index in
             [originalGroups[index]] + originalGroups.enumerated().filter { $0.offset != index }.map(\.element)
         } ?? originalGroups
@@ -557,12 +576,10 @@ private struct ProviderModelsSection: View {
                 .padding(.horizontal, 10).padding(.vertical, 6)
             }
             if data.provider == .codex {
-                if currentIndex != nil, let first = groups.first {
-                    accountHeader(first, isCurrent: true)
-                } else {
-                    accountHeader(AccountModelGroup(accountName: currentName, models: []), isCurrent: true)
-                }
-                if !(currentIndex != nil && isAccountCollapsed(groups[0], isCurrent: true)) {
+                let current = currentIndex.map { originalGroups[$0] }
+                    ?? AccountModelGroup(accountName: currentName, key: currentKey, models: [])
+                accountHeader(current, isCurrent: true)
+                if !isAccountCollapsed(current, isCurrent: true) {
                     CodexLocalUsageMenuCard(model: .shared, language: language)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
@@ -573,7 +590,7 @@ private struct ProviderModelsSection: View {
                 }
             }
 
-            ForEach(Array(groups.enumerated()), id: \.offset) { groupIndex, group in
+            ForEach(Array(groups.enumerated()), id: \.element.accountName) { groupIndex, group in
                 let rows = group.models
                 let isCurrentGroup = data.provider == .codex && currentIndex != nil && groupIndex == 0
                 // 账号名为空的分组不画账号头。那一行的内容退化成「来源词 + Unknown
@@ -658,13 +675,13 @@ private struct ProviderModelsSection: View {
             }
         }
         .onChange(of: CodexLocalUsageModel.shared.currentAccountID) { _, _ in
-            accountCollapseOverrides = [:]
             notifyLayoutChange()
         }
     }
 
     @ViewBuilder
     private func providerHeader() -> some View {
+        let activity: MenuActivityCount? = activeTaskCount > 0 ? .tasks(activeTaskCount) : nil
         Button(action: onToggleCollapse) {
             HStack(alignment: .firstTextBaseline) {
                 HStack(spacing: 4) {
@@ -677,18 +694,24 @@ private struct ProviderModelsSection: View {
                         .foregroundStyle(.secondary)
 
                     Text(data.provider.displayName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11, weight: activity == nil ? .semibold : .bold))
+                        .foregroundStyle(activity == nil ? Color.secondary : Color.primary)
+                        .fixedSize()
+
+                    if let activity {
+                        MenuActivityBadge(activity: activity, language: language)
+                    }
 
                     if data.provider != .codex,
                        let source = providerSourceSummary() {
                         Text(source)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.tertiary)
+                            .lineLimit(1)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Text(providerHeaderTrailing ?? "")
                     .font(.system(size: 10, weight: .medium, design: .rounded))
@@ -705,7 +728,8 @@ private struct ProviderModelsSection: View {
         .onHover { over in hoverTooltip(over, id: providerTooltipID) }
         .menuTooltipAnchor(
             id: providerTooltipID,
-            lines: [language.providerCollapseHint(isCollapsed: isCollapsed)],
+            lines: [activity?.description(language), language.providerCollapseHint(isCollapsed: isCollapsed)]
+                .compactMap { $0 },
             isHovered: hoveredTooltipID == providerTooltipID)
     }
 
@@ -715,11 +739,13 @@ private struct ProviderModelsSection: View {
     private func accountHeader(_ group: AccountModelGroup, isCurrent: Bool) -> some View {
         let tooltipID = accountTooltipID(group.accountName)
         if data.provider == .codex {
+            let activity = viewModel.codexMenuActivity(for: group.key)
             let isCollapsed = isAccountCollapsed(group, isCurrent: isCurrent)
             let selectedCycle = selectedCycleRow(group)
             let trailing = accountTrailing(group, isCurrent: isCurrent, selectedCycle: selectedCycle)
             Button {
-                toggleAccountCollapsed(group)
+                viewModel.toggleCodexAccountCollapsed(group.key, isCurrent: isCurrent)
+                notifyLayoutChange()
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     HStack(spacing: 4) {
@@ -729,18 +755,15 @@ private struct ProviderModelsSection: View {
                             .frame(width: 8)
 
                         Text(group.accountName.map { MenuAccountPrivacy.display($0, masked: masksMenuAccounts) } ?? "Unknown account")
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 10, weight: activity == nil ? .medium : .bold, design: .rounded))
+                            .foregroundStyle(activity == nil ? Color.secondary : Color.primary)
                             .lineLimit(1)
                             // 放不下就省略，不缩字号：账号名一缩，同一区块里
                             // 各行字号就不一致了（远看像某个账号"特殊"）。
                             .truncationMode(.tail)
 
-                        if isAccountInUse(group) {
-                            Circle()
-                                .fill(Color.accentColor)
-                                .frame(width: 5, height: 5)
-                                .accessibilityLabel(language == .simplifiedChinese ? "正在使用" : "In use now")
+                        if let activity {
+                            MenuActivityBadge(activity: activity, language: language)
                         }
 
                         if let plan = accountPlanSummary(group.models) {
@@ -777,7 +800,7 @@ private struct ProviderModelsSection: View {
             .onHover { over in hoverTooltip(over, id: tooltipID) }
             .menuTooltipAnchor(
                 id: tooltipID,
-                lines: accountTrailingHelpLines(trailing),
+                lines: [activity?.description(language)].compactMap { $0 } + accountTrailingHelpLines(trailing),
                 isHovered: hoveredTooltipID == tooltipID)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1006,40 +1029,11 @@ private struct ProviderModelsSection: View {
         return source + " · " + shortClockText(from: updated)
     }
 
-    private func accountCollapseKey(_ group: AccountModelGroup) -> String {
-        group.accountName ?? "__unknown__"
-    }
-
     private func isAccountCollapsed(_ group: AccountModelGroup, isCurrent: Bool) -> Bool {
-        // 折叠语义只属于 Codex 的账号分组；其他供应商的分组始终展开。
         guard data.provider == .codex else { return false }
-        if let override = accountCollapseOverrides[accountCollapseKey(group)] {
-            return override
-        }
-        // 正在被用的账号默认展开：用户问的是"这个账号还剩多少"，而它此刻
-        // 正在消耗额度 —— 把它折起来等于把最该看的数字藏起来。
-        if isAccountInUse(group) { return false }
-        return !isCurrent
-    }
-
-    /// 这个账号此刻正在被用（网关报的在途请求落在它名下）。
-    private func isAccountInUse(_ group: AccountModelGroup) -> Bool {
-        data.provider == .codex
-            && viewModel.isCodexAccountInUse(group.accountName)
-    }
-
-    private func toggleAccountCollapsed(_ group: AccountModelGroup) {
-        let wasCollapsed = isAccountCollapsed(group, isCurrent: isCurrentAccountGroup(group))
-        accountCollapseOverrides[accountCollapseKey(group)] = !wasCollapsed
-        notifyLayoutChange()
-    }
-
-    private func isCurrentAccountGroup(_ group: AccountModelGroup) -> Bool {
-        guard data.provider == .codex,
-              let currentName = CodexLocalUsageModel.shared.currentAccountID
-                  .flatMap({ CodexLocalUsageModel.shared.accountLabels[$0] }),
-              let account = group.accountName else { return false }
-        return currentName.caseInsensitiveCompare(account) == .orderedSame
+        // 没有账号头的汇总行（Pool / Current）不跟随匿名用量卡的折叠选择。
+        if group.key.isEmpty && !isCurrent { return true }
+        return viewModel.isCodexAccountCollapsed(group.key, isCurrent: isCurrent)
     }
 
     /// providerHeader 右侧用的副标题（当前只对 MiniMax 显示套餐 + 到期日）。
@@ -1088,6 +1082,7 @@ private struct ProviderModelsSection: View {
         else { return nil }
         return data.models.first {
             ($0.accountName ?? "").caseInsensitiveCompare(currentName) == .orderedSame
+                || $0.accountKey?.caseInsensitiveCompare(currentName) == .orderedSame
         }
     }
 

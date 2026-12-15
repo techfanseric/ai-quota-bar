@@ -23,9 +23,11 @@ private final class FakeBrightness: DisplayBrightnessControlling {
 
 private final class FakeLidState: LidStateProviding {
     var closed = false
+    private(set) var readCount = 0
 
     func isLidClosed() -> Bool {
-        closed
+        readCount += 1
+        return closed
     }
 }
 
@@ -240,7 +242,8 @@ final class ClosedLidModeManagerBrightnessArmingTests: XCTestCase {
                 brightness: brightness,
                 lidState: FakeLidState(),
                 defaults: defaults
-            )
+            ),
+            isSupported: true
         )
     }
 
@@ -286,5 +289,34 @@ final class ClosedLidModeManagerBrightnessArmingTests: XCTestCase {
         XCTAssertEqual(brightness.value, 0.6)
         XCTAssertNil(
             defaults.object(forKey: "closedLidDimSavedBrightness"))
+    }
+
+    func testMacWithoutLidIgnoresSavedPreferenceAndSkipsMonitoring() {
+        defaults.set(true, forKey: ClosedLidModeManager.enabledKey)
+        defaults.set(Float(0.6), forKey: "closedLidDimSavedBrightness")
+        let lidState = FakeLidState()
+        let controller = ClosedLidBrightnessController(
+            brightness: brightness,
+            lidState: lidState,
+            defaults: defaults
+        )
+        let desktopManager = ClosedLidModeManager(
+            defaults: defaults,
+            closedLidBrightnessController: controller,
+            isSupported: false
+        )
+
+        desktopManager.start()
+        desktopManager.isEnabled = true
+        desktopManager.setTaskActive(true)
+        desktopManager.retryRegistration()
+        desktopManager.stop()
+
+        XCTAssertFalse(desktopManager.isEnabled)
+        XCTAssertEqual(desktopManager.status, .disabled)
+        XCTAssertFalse(controller.isArmed)
+        XCTAssertEqual(lidState.readCount, 0)
+        XCTAssertTrue(brightness.appliedValues.isEmpty)
+        XCTAssertTrue(defaults.bool(forKey: ClosedLidModeManager.enabledKey))
     }
 }

@@ -1,5 +1,30 @@
 import Foundation
 
+enum MenuActivityCount: Equatable {
+    case tasks(Int)
+    case requests(Int)
+
+    func label(_ language: AppLanguage) -> String {
+        switch self {
+        case .tasks(let count):
+            return language == .simplifiedChinese ? "\(count) 个任务" : "\(count) task\(count == 1 ? "" : "s")"
+        case .requests(let count):
+            return language == .simplifiedChinese ? "\(count) 个请求" : "\(count) request\(count == 1 ? "" : "s")"
+        }
+    }
+
+    func description(_ language: AppLanguage) -> String {
+        switch self {
+        case .tasks(let count):
+            return language == .simplifiedChinese ? "\(count) 个任务运行中" : "\(label(language)) running"
+        case .requests(let count):
+            return language == .simplifiedChinese
+                ? "\(count) 个请求处理中，无法确认任务数"
+                : "\(label(language)) in flight, task count unavailable"
+        }
+    }
+}
+
 struct LeftClickMenuAccountKey: Codable, Hashable {
     let providerRaw: String
     let normalizedAccount: String
@@ -25,9 +50,10 @@ struct LeftClickMenuDisplayPreferences: Codable, Equatable {
 
     var hiddenAccounts: Set<LeftClickMenuAccountKey> = []
     var hiddenModels: Set<MobileDashboardModelSelectionKey> = []
-    /// 收起的供应商区。App 开关（跟随模式）与用户手动点击都会写这个集合，
-    /// 最后一次操作生效；菜单重开与 App 重启后保持。
+    /// 左键菜单只记录用户的手动选择，与应用和任务的运行状态无关。
     var collapsedProviders: Set<UsageProvider> = []
+    /// 显式展开和收起都要保留，切换登录账号时也不能覆盖。
+    var codexAccountCollapsed: [String: Bool] = [:]
     /// 仅在用户调整过顺序时持久化；nil 表示沿用 `UsageProvider.leftClickMenuDefaultOrder`。
     var customProviderOrder: [UsageProvider]?
 
@@ -72,6 +98,8 @@ struct LeftClickMenuDisplayPreferences: Codable, Equatable {
         collapsedProviders = try container.decodeIfPresent(
             Set<UsageProvider>.self,
             forKey: .collapsedProviders) ?? []
+        codexAccountCollapsed = try container.decodeIfPresent(
+            [String: Bool].self, forKey: .codexAccountCollapsed) ?? [:]
         customProviderOrder = Self.normalizedCustomOrder(
             try container.decodeIfPresent([String].self, forKey: .customProviderOrder)?
                 .compactMap(UsageProvider.init(rawValue:)))

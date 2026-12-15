@@ -3,7 +3,7 @@ import Foundation
 /// Codex 账号此刻的归属状态。
 ///
 /// 回答的是"**哪个账号正在被用**"，不是"这个环属于哪个模型族"。两者正交：
-/// 模型族归属决定流光画在哪个环上，账号归属决定 Codex 这一栏画几个环。
+/// 模型族决定供应商，账号归属决定哪些 Codex 环显示活跃点和流光。
 struct MagpieAccountUsage: Equatable, Sendable {
     enum State: Equatable, Sendable {
         /// 没有账号在服务。
@@ -24,17 +24,16 @@ struct MagpieAccountUsage: Equatable, Sendable {
     var busyCounts: [String: Int]
     /// 在途但归属不明的请求数。
     var unattributedRequests: Int
+    /// 仅在账号的全部在途请求都能关联会话时提供去重后的任务数。
+    var taskCounts: [String: Int] = [:]
+    var ringForecast: MagpieRingForecast?
 
     static let idle = Self(
         state: .idle, busyCounts: [:], unattributedRequests: 0)
     static let unavailable = Self(
         state: .unavailable, busyCounts: [:], unattributedRequests: 0)
 
-    /// 正在服务的账号，按请求数从多到少；同数按账号名定序，保证环的
-    /// 位置不会因为负载波动而左右跳动。
-    ///
-    /// 排序在这里重算，而不是信任 `state` 里的数组顺序 —— 顺序是**显示**
-    /// 的不变量，必须由消费者自己保证，不能指望每个生产者都记得排。
+    /// 按请求数列出活跃账号，同数按账号名定序。额度环另按报告顺序排列。
     var activeAccounts: [String] {
         switch state {
         case .active(let accounts):
@@ -78,17 +77,25 @@ enum MagpieAccountUsageResolver {
     /// 与既有流光口径一致：排队、RPM 等待、脱敏都不算"模型在跑"。
     static func resolve(
         _ snapshot: MagpieModelActivitySnapshot,
-        provider: UsageProvider = .codex
+        provider: UsageProvider = .codex,
+        rootBySession: [String: String] = [:]
     ) -> MagpieAccountUsage {
         guard snapshot.isConfigured else { return .idle }
         guard snapshot.isAvailable else { return .unavailable }
 
         var busy: [String: Int] = [:]
         var unattributed = 0
+        var identifiedRequests: [String: Int] = [:]
+        var roots: [String: Set<String>] = [:]
 
         for request in snapshot.requests where request.provider == provider {
             if let account = request.accountKey, !account.isEmpty {
                 busy[account, default: 0] += 1
+                if let session = request.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !session.isEmpty {
+                    identifiedRequests[account, default: 0] += 1
+                    roots[account, default: []].insert(rootBySession[session] ?? session)
+                }
             } else {
                 unattributed += 1
             }
@@ -107,14 +114,19 @@ enum MagpieAccountUsageResolver {
             return MagpieAccountUsage(
                 state: .active(Self.ordered(busy)),
                 busyCounts: busy,
-                unattributedRequests: unattributed)
+                unattributedRequests: unattributed,
+                taskCounts: roots.filter { identifiedRequests[$0.key] == busy[$0.key] }
+                    .mapValues(\.count),
+                ringForecast: snapshot.ringForecast)
         }
         if unattributed > 0 {
             return MagpieAccountUsage(
                 state: .ambiguous, busyCounts: [:],
-                unattributedRequests: unattributed)
+                unattributedRequests: unattributed, ringForecast: snapshot.ringForecast)
         }
-        return .idle
+        var idle = MagpieAccountUsage.idle
+        idle.ringForecast = snapshot.ringForecast
+        return idle
     }
 
     /// 车道键 `provider@account` → 账号（邮箱，小写）。

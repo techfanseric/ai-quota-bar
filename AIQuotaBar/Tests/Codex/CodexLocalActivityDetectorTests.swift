@@ -127,6 +127,25 @@ final class CodexLocalActivityDetectorTests: XCTestCase {
         XCTAssertEqual(detector.detectSnapshot(now: now + 3), .empty)
     }
 
+    func testUnchangedDatabaseStillExpiresCandidatesAndReadsAppendedRollouts() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let now = Date(timeIntervalSince1970: 90_000)
+        let file = fixture.directory.appendingPathComponent("cached.jsonl")
+        try writeRollout([try eventRecord("task_started", turnID: "one", timestamp: now)], to: file)
+        try fixture.insert(id: "thread", rolloutURL: file, updatedAt: 90_000)
+        let detector = CodexLocalActivityDetector(stateDatabaseURL: fixture.databaseURL, recentActivityWindow: 10)
+        XCTAssertEqual(detector.detectSnapshot(now: now).activeSessionIDs, ["thread"])
+        XCTAssertEqual(detector.detectSnapshot(now: now + 11), .empty)
+        XCTAssertEqual(detector.detectSnapshot(now: now + 5).activeSessionIDs, ["thread"])
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        let completed = try eventRecord("task_complete", turnID: "one", timestamp: now + 6)
+        try handle.write(contentsOf: Data((completed + "\n").utf8))
+        try handle.close()
+        XCTAssertTrue(detector.detectSnapshot(now: now + 6).activeSessionIDs.isEmpty)
+    }
+
     func testDefaultDatabaseFollowsConfiguredCodexHome() {
         let url = CodexLocalActivityDetector.defaultStateDatabaseURL(
             environment: ["CODEX_HOME": "/tmp/custom-codex-home"],

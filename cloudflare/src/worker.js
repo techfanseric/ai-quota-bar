@@ -1,3 +1,4 @@
+import { syncGateway } from './sync-gateway.js';
 import { listQuotaSamples, listAccountSummaries, listDevices } from './legacy-quota.js';
 import { teamQuota, quotaAccounts, deleteTeamQuota, adminQuotaHeads, adminQuotaHistory } from './team-quota.js';
 import { operations, authorized } from "./operations.js";
@@ -11,8 +12,9 @@ import { codexWatchService } from './codex-watch.js';
 // masquerade as a filter that worked.
 const HISTORY_PARAMS = new Set(['team_id', 'provider', 'account', 'hours', 'model']);
 
-export default {
-  async fetch(request, env) {
+export default { fetch(request, env) { return syncGateway(request, env, serve); } };
+
+async function serve(request, env) {
     try {
       const url = new URL(request.url);
       if (env.MIGRATION_READ_ONLY === "true" && ["POST", "PUT", "DELETE"].includes(request.method)) {
@@ -183,8 +185,7 @@ export default {
       if (d1Response) return d1Response;
       return json({ error: "internal_error", message: error.message }, 500);
     }
-  },
-};
+}
 
 /// D1 故障分类：客户端靠 `error` code 区分"当日配额耗尽"（等 UTC 0 点重置即可）
 /// 和其它 D1 错误，不再统一显示 internal_error。

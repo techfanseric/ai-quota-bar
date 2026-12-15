@@ -35,6 +35,54 @@ final class MagpieModelActivityDetectorTests: XCTestCase {
         XCTAssertNotNil(MagpieModelActivityDetector.endpoint(in: config + "\nname = 'Magpie'"))
     }
 
+    func testAccountManagementRequiresAnActiveLocalMagpieRoute() {
+        let providers = """
+        [model_providers.magpie]
+        base_url = 'http://localhost:3425/v1'
+        [model_providers."alias"] # same local gateway
+        base_url = 'http://127.0.0.1:3425/v1'
+        [model_providers.other]
+        base_url = 'http://localhost:9900/v1'
+        """
+        func managed(_ root: String) -> Bool {
+            MagpieModelActivityDetector.endpoint(in: root + "\n" + providers, selectedOnly: true) != nil
+        }
+        XCTAssertTrue(managed("model_provider = 'magpie'"))
+        XCTAssertTrue(managed("model_provider = 'alias'"))
+        XCTAssertTrue(managed("openai_base_url = 'http://127.0.0.1:3425/backend-api/codex'"))
+        XCTAssertFalse(managed(""))
+        XCTAssertFalse(managed("model_provider = 'openai'"))
+        XCTAssertFalse(managed("openai_base_url = 'http://localhost:9900/backend-api/codex'"))
+        XCTAssertFalse(managed("openai_base_url = 'https://remote.example/backend-api/codex'"))
+        XCTAssertFalse(managed("""
+        model_provider = 'other'
+        openai_base_url = 'http://localhost:3425/backend-api/codex'
+        """))
+        XCTAssertFalse(managed("""
+        instructions = '''
+        model_provider = 'magpie'
+        '''
+        [profiles.unused]
+        model_provider = 'magpie'
+        """))
+    }
+
+    func testSelectedGatewayAcceptsEquivalentTOMLSpellings() {
+        for config in [
+            #"""
+            "model_provider" = """magpie"""
+            [model_providers . magpie] # local provider
+            base_url = """http://127.0.0.1:3425/v1"""
+            """#,
+            """
+            model_providers.magpie = { name = "Magpie", base_url = "http://127.0.0.1:3425/v1", wire_api = "responses" }
+            model_provider = "magpie"
+            """
+        ] {
+            XCTAssertNotNil(MagpieModelActivityDetector.endpoint(in: config, selectedOnly: true))
+        }
+    }
+
     func testActualFallbackModelsDriveCountsNotClientOrRequestedGroup() throws {
         let concurrency = Data(#"{"object":"concurrency","active":[{"id":1,"agent":"codex","phase":"upstream","route":9},{"id":2,"agent":"codex","phase":"upstream","route":10},{"id":3,"agent":"codex","phase":"rpm","route":9},{"id":1,"agent":"codex","phase":"upstream","route":9},{"id":4,"agent":"other","phase":"upstream","route":9}]}"#.utf8)
         let trace = Data(#"{"object":"trace","routes":[{"id":9,"done":false,"provider":"group","model":"auto/k3","order":[{"id":"c","provider":"codex","model":"gpt-6"},{"id":"m","provider":"minimax-cn","model":"MiniMax-M3.1"}],"tries":[{"id":"c","model":"gpt-6","done":true},{"id":"m","model":"MiniMax-M3.1","done":false}]},{"id":10,"done":false,"order":[{"id":"g","provider":"zcode-plugin","model":"GLM-5.3"}],"tries":[{"id":"g","model":"GLM-5.3","done":false}]}]}"#.utf8)
@@ -147,7 +195,12 @@ final class MagpieModelActivityDetectorTests: XCTestCase {
 
         MagpieActivityFixtureProtocol.prepare(
             active: #"{"object":"concurrency","active":[{"id":1,"agent":"other","phase":"upstream","route":9}],"data":{"codex@a@example.com":{"busy":1,"waiting":0}}}"#,
-            trace: #"{"object":"trace","routes":[]}"#)
+            trace: """
+            {"object":"trace","seq":12,"routes":[{"id":9,"done":true,"agent":"codex",
+             "provider":"codex","time":"\(Date().ISO8601Format())","tries":[],
+             "order":[{"id":"a","provider":"codex","model":"gpt","who":"a@example.com",
+                       "kind":"account","known":true,"routing":"codex-pace/surplus"}]}]}
+            """)
 
         let snapshot = await detector.snapshot()
         XCTAssertTrue(snapshot.isAvailable)
@@ -155,6 +208,18 @@ final class MagpieModelActivityDetectorTests: XCTestCase {
         XCTAssertEqual(
             MagpieAccountUsageResolver.resolve(snapshot).activeAccounts,
             ["a@example.com"])
+        XCTAssertEqual(snapshot.ringForecast?.candidates, ["a@example.com"])
+        MagpieActivityFixtureProtocol.prepare(
+            active: #"{"object":"concurrency","active":[]}"#, trace: "unreadable")
+        let idle = await detector.snapshot()
+        XCTAssertEqual(idle.ringForecast, snapshot.ringForecast)
+        XCTAssertTrue(idle.requests.isEmpty)
+        MagpieActivityFixtureProtocol.prepare(
+            active: #"{"object":"concurrency","active":[{"id":2,"agent":"codex","phase":"upstream","route":10}]}"#,
+            trace: #"{"object":"trace","seq":13,"routes":[]}"#)
+        let resumed = await detector.snapshot()
+        XCTAssertEqual(MagpieActivityFixtureProtocol.lastAfter, "12")
+        XCTAssertEqual(resumed.ringForecast, snapshot.ringForecast)
     }
 }
 

@@ -10,21 +10,27 @@ final class MenuBarRingRenderingTests: XCTestCase {
                  scale: CGFloat = 2, tasks: Int = 1, reduceMotion: Bool = false,
                  placeholderStyle: MenuBarPlaceholderStyle = .openAIConnectivity,
                  taskWaveLayout: MenuBarTaskWaveLayout = .evenlySpaced,
-                 isDimmingActive: Bool = false) -> CompactStatusRenderState {
+                 isAccountActive: Bool = false, hiddenProviderTasks: Int = 0,
+                 isDimmingActive: Bool = false, predicted: Bool? = nil) -> CompactStatusRenderState {
             CompactStatusRenderState(snapshots: [MenuBarSnapshot(provider: .codex, modelName: nil,
                 remainingPercent: percent, ringPercent: percent, paceDeltaPercent: 0,
                 ringTrend: nil,
-                resetsAt: nil, state: .ready, isLowQuota: false, tooltip: tooltip)],
+                resetsAt: nil, state: .ready, isLowQuota: false, tooltip: tooltip,
+                isAccountActive: isAccountActive, isPredictedAccount: predicted)],
                 connectivity: .reachable, pace: .staged, taskWaveLayout: taskWaveLayout,
-                selfTesting: false, tasks: [.codex: tasks],
+                selfTesting: false, tasks: [.codex: tasks, .kimi: hiddenProviderTasks],
                 padding: 4, spacing: 4, appearance: appearance, scale: scale, height: 22, reduceMotion: reduceMotion,
                 placeholderStyle: placeholderStyle, isDimmingActive: isDimmingActive)
         }
         XCTAssertEqual(key(), key(tooltip: "countdown changed"))
+        XCTAssertNotEqual(key(predicted: true), key(predicted: false))
         XCTAssertNotEqual(key(), key(percent: 49))
         XCTAssertNotEqual(key(), key(appearance: "light"))
         XCTAssertNotEqual(key(), key(scale: 1))
         XCTAssertNotEqual(key(), key(tasks: 2))
+        XCTAssertEqual(key(), key(hiddenProviderTasks: 3))
+        XCTAssertEqual(key(tasks: 5), key(tasks: 6))
+        XCTAssertNotEqual(key(), key(isAccountActive: true))
         XCTAssertNotEqual(key(), key(reduceMotion: true))
         XCTAssertNotEqual(key(), key(placeholderStyle: .providerCount))
         XCTAssertNotEqual(key(), key(placeholderStyle: .brandMark))
@@ -73,7 +79,7 @@ final class MenuBarRingRenderingTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             StatusBarAnimationCadence.taskWaveSegmentCount,
             16)
-        XCTAssertEqual(StatusBarAnimationCadence.taskWaveFramesPerSecond, 30)
+        XCTAssertEqual(StatusBarAnimationCadence.framesPerSecond, 12)
     }
 
     @MainActor
@@ -625,6 +631,38 @@ final class MenuBarRingRenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testForecastDimsWholeRingsAndKeepsActivityLocal() throws {
+        let view = StatusBarCompactRingsView()
+        let rings: [MenuBarSnapshot] = (0..<5).map { (i: Int) -> MenuBarSnapshot in
+            let active = i == 1
+            let predicted = i == 3
+            return MenuBarSnapshot(provider: .codex, modelName: "Weekly",
+                remainingPercent: 75, ringPercent: 75, paceDeltaPercent: 5,
+                ringTrend: nil, resetsAt: nil, state: .ready, isLowQuota: false,
+                tooltip: "Account \(i)", accountKey: String(i), isAccountActive: active,
+                isPredictedAccount: predicted, accountRequestCount: active ? 2 : 0)
+        }
+        view.setSnapshots(rings, codexConnectivity: .reachable, paceDisplayMode: .staged,
+            isSelfTesting: false, activeTaskCounts: [.codex: 2], horizontalPadding: 4,
+            ringSpacing: 4, accessibilityLabel: "Codex")
+        XCTAssertEqual(view.activeTaskCountsForTesting, [0, 2, 0, 0, 0])
+        let frame = try XCTUnwrap(view.renderedFrames(scale: 2, height: 22).first)
+        let bitmap = try XCTUnwrap(frame.representations.compactMap { $0 as? NSBitmapImageRep }
+            .first { $0.pixelsHigh == 44 })
+        for index in 0..<5 {
+            let start = 4 + 23 * index
+            XCTAssertEqual(view.ringIndex(at: CGFloat(start + 9)), index)
+            var peak: CGFloat = 0
+            for x in (2 * start)..<(2 * (start + 19)) {
+                for y in 0..<bitmap.pixelsHigh {
+                    peak = max(peak, bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0)
+                }
+            }
+            XCTAssertEqual(peak, [0.40, 0.68, 0.40, 1, 0.40][index], accuracy: 0.03)
+        }
+    }
+
+    @MainActor
     func testCompactButtonFramesPreserveSizeAndAnimate() throws {
         let view = StatusBarCompactRingsView(
             frame: NSRect(x: 0, y: 0, width: 44, height: 22))
@@ -653,7 +691,8 @@ final class MenuBarRingRenderingTests: XCTestCase {
             height: 22,
             showsProviderInitials: true)
 
-        XCTAssertEqual(frames.count, 54)
+        XCTAssertEqual(frames.count, 22)
+        XCTAssertEqual(view.animationDuration, 1.8)
         XCTAssertEqual(frames.first?.size.height, 22)
         XCTAssertEqual(hoverFrames.count, 1)
         XCTAssertNotEqual(

@@ -29,8 +29,9 @@ final class UsageViewModel {
         Set<MobileDashboardModelSelectionKey>()
     private(set) var cloudModelQuotaSamples: [String: [ModelQuotaSample]] = [:]
     private(set) var utilizationHistories: [UsageProvider: ModelUtilizationStoreData] = [:]
-    private let utilizationStore = ModelUtilizationHistoryStore.shared
-    private let quotaSampleStore = ModelQuotaSampleStore.shared
+    private let utilizationStore: ModelUtilizationHistoryStore
+    private let quotaSampleStore: ModelQuotaSampleStore
+    private let watchStore: CodexWatchStore
     private let utilizationSampleThrottle: TimeInterval = 3600
 
     // MARK: - Settings
@@ -271,13 +272,7 @@ final class UsageViewModel {
     /// 对外提供给他人的关注应答缓存（那里读的是刷新后的数据）。
     @ObservationIgnored var onUsageDidRefresh: (@MainActor () -> Void)?
 
-    /// Codex 账号此刻的归属状态。
-    ///
-    /// 由 `CodexSleepProtectionCoordinator` 在读到网关活动后写入。它决定
-    /// Codex 那一栏画几个环、每个环画哪个账号的额度。
-    ///
-    /// 设为 nil（默认）表示"没有账号归属信息"，Codex 退回单个环 —— 这是
-    /// 没接 Magpie 的机器上的既有行为。
+    /// 网关提供各账号的实时请求和调度信息。环的顺序沿用额度报告。
     var codexAccountUsage: MagpieAccountUsage? {
         didSet {
             guard codexAccountUsage != oldValue else { return }
@@ -344,17 +339,11 @@ final class UsageViewModel {
         }
     }
 
-    /// 开启后，菜单栏（常驻 ring 除外）只显示对应桌面应用正在运行的供应商，左键菜单中
-    /// 未运行应用的供应商区自动收起。不影响配额刷新与设置页。
+    /// 跟随应用过滤菜单栏（常驻 ring 除外），不改变左键菜单的展开状态。
     var followRunningApps: Bool {
         didSet {
             UserDefaults.standard.set(
                 followRunningApps, forKey: Self.followRunningAppsKey)
-            if followRunningApps {
-                // 开启瞬间全量对齐一次；之后由 App 开关事件增量维护。
-                lastPresenceRunning = appPresenceMonitor.runningProviders
-                applyRunningAppsToCollapsedProviders(changedProviders: nil)
-            }
             updateStatusBarText()
         }
     }
@@ -573,17 +562,16 @@ final class UsageViewModel {
                         $0.modelName.localizedCaseInsensitiveContains("5h")
                     }) ?? pickPrimary(from: currentModels)
                     : pickPrimary(from: currentModels)
-                // Codex 有多个账号同时在用时，一个账号一个环。
+                // Magpie 账号环按额度报告顺序常驻，调度变化只更新亮度。
                 if provider == .codex {
                     let accountSnapshots = codexAccountRingSnapshots(
-                        models: models, currentModels: currentModels)
+                        models: models, now: now)
                     if !accountSnapshots.isEmpty { return accountSnapshots }
                 }
                 if let primary {
                     var snapshot = makeMenuBarSnapshot(primary: primary, models: models)
                     if provider == .codex,
-                       let notice = codexUnrepresentedAccountNotice(
-                            includeActiveAccounts: false) {
+                       let notice = codexActivityNotice {
                         snapshot.tooltip += notice
                     }
                     return [snapshot]
@@ -594,87 +582,58 @@ final class UsageViewModel {
             }
     }
 
-    /// Codex 账号环：每个正在被用的账号一个。
-    ///
-    /// **替换**而不是叠加：Codex 那一栏的语义是"你正在用���些账号"，不是
-    /// "Codex 模型族"再叠一层账号。叠加会让两个 Codex 环的百分比含义不同
-    /// （一个是池平均、一个是单账号），用户分不清哪个是真的。
-    ///
-    /// 没有账号在用时返回空数组，调用方退回现有的单个 Codex 环 ——
-    /// 行为与改动前完全一致。
     private func codexAccountRingSnapshots(
-        models: [ModelUsageData],
-        currentModels: [ModelUsageData]
+        models: [ModelUsageData], now: Date
     ) -> [MenuBarSnapshot] {
-        guard let usage = codexAccountUsage else { return [] }
-        switch usage.state {
-        case .idle:
-            return []
-        case .ambiguous:
-            // 归属不到具体账号：不猜。退回单个 Codex 环。
-            return []
-        case .active, .unavailable:
-            // 用 `activeAccounts` 而不是 `state` 里的原数组：环的顺序是
-            // 用户唯一能用来区分多个 C 环的线索，必须由这一层自己定死，
-            // 不能指望上游每次都恰好排好。
-            // unavailable 在这里保留**最后一次可信**的账号与额度，不突然
-            // 换成 Current；附带的提示会说明活动信息已暂时不可读。
-            let limited = Array(usage.activeAccounts.prefix(Self.maximumCodexAccountRings))
-            var snapshots: [MenuBarSnapshot] = limited.map { account in
-                guard let primary = codexPrimaryModel(
-                    forAccount: account, in: currentModels) else {
-                    // 正在使用但额度行暂时缺失，不是一个可以静默删掉的环。
-                    // 否则「有三个账号在跑」会突然只画两个，另一个连原因
-                    // 都看不到。
-                    var unavailable = makeMenuBarStateSnapshot(
-                        provider: .codex, state: .unavailable)
-                    let displayName = Self.codexAccountDisplayName(
-                        account, fallback: nil)
-                    unavailable.accountKey = account
-                    unavailable.isAccountActive = true
-                    unavailable.tooltip = appLanguage.menuBarReadyTooltip(
-                        provider: .codex,
-                        modelName: "Magpie",
-                        remainingText: appLanguage == .simplifiedChinese ? "不可用" : "unavailable",
-                        weeklyRemainingPercent: nil,
-                        paceDeltaPercent: nil,
-                        resetText: appLanguage == .simplifiedChinese ? "未知" : "unknown",
-                        accountName: displayName,
-                        isAccountActive: true)
-                    return unavailable
+        let usage = codexAccountUsage ?? .idle
+        let cards = models.filter {
+            $0.provider == .codex && $0.isMagpieQuotaRow
+                && !$0.isCodexPoolQuota && !$0.isCodexCurrentAccountQuota
+                && !Self.codexAccountKey($0).isEmpty
+        }
+        let grouped = Dictionary(grouping: cards, by: Self.codexAccountKey)
+        var seen = Set<String>()
+        let reported = cards.map(Self.codexAccountKey).filter { seen.insert($0).inserted }
+        let accounts = reported + usage.activeAccounts.filter { seen.insert($0).inserted }
+        guard accounts.count > 1 || !usage.activeAccounts.isEmpty else { return [] }
+
+        let windows = grouped.mapValues { rows in
+            rows.filter { $0.modelName != "Magpie" && ($0.endTime ?? .distantFuture) > now }
+        }
+        let preferred = usage.isAvailable && providerErrors[.codex] == nil
+            ? usage.ringForecast?.preferred(in: windows, now: now) ?? [] : []
+        let chinese = appLanguage == .simplifiedChinese
+        let notice = codexActivityNotice
+        return accounts.map { key in
+            let rows = windows[key] ?? []
+            let count = usage.isAvailable ? usage.busyCounts[key] ?? 0 : 0
+            let name = Self.codexAccountDisplayName(key, fallback: grouped[key]?.first?.accountName)
+            var snapshot: MenuBarSnapshot
+            if let primary = codexPrimaryModel(in: rows) {
+                snapshot = makeMenuBarSnapshot(
+                    primary: primary, models: rows, accountName: name, isAccountActive: count > 0)
+            } else {
+                snapshot = makeMenuBarStateSnapshot(provider: .codex, state: .unavailable)
+                snapshot.tooltip = name + (chinese ? " · Codex 额度不可用" : " · Codex quota unavailable")
+                snapshot.isAccountActive = count > 0
+                if count > 0 { snapshot.tooltip += chinese ? "\n正在使用" : "\nIn use now" }
+            }
+            snapshot.accountKey = key
+            snapshot.accountRequestCount = count
+            if !preferred.isEmpty {
+                snapshot.isPredictedAccount = preferred.contains(key)
+                if preferred.contains(key) {
+                    snapshot.tooltip += preferred.count == 1
+                        ? (chinese ? "\nMagpie · 预计下次首选（周余量）" : "\nMagpie · Likely next by weekly surplus")
+                        : (chinese ? "\nMagpie · 下次首选并列，按权重轮换" : "\nMagpie · Tied for next, weighted rotation")
                 }
-                // 显示名用那一行自己的账号名（Magpie 给的别名，没有别名就是
-                // 邮箱），不是网关的邮箱 —— 别名是用户自己起的，正是给他看的。
-                let displayName = Self.codexAccountDisplayName(
-                    account, fallback: primary.accountName)
-                var snapshot = makeMenuBarSnapshot(
-                    primary: primary, models: models,
-                    accountName: displayName, isAccountActive: true)
-                snapshot.accountKey = account
-                return snapshot
             }
-            let represented = Set(snapshots.compactMap(\.accountKey))
-            let omitted = usage.activeAccounts.filter { !represented.contains($0) }
-            let notices = [
-                omitted.isEmpty ? nil : codexUnrepresentedAccountNotice(
-                    omittedAccounts: omitted),
-                codexUnrepresentedAccountNotice(includeActiveAccounts: false),
-            ].compactMap { $0 }
-            if !notices.isEmpty, !snapshots.isEmpty {
-                snapshots[0].tooltip += notices.joined()
-            }
-            return snapshots
+            if key == accounts.first, let notice { snapshot.tooltip += notice }
+            return snapshot
         }
     }
 
-    /// 没法独占一个环的在用账号，以及归属不明的活动说明。
-    ///
-    /// 三环上限只限制菜单栏宽度，不能把第四个正在消耗额度的账号从用户
-    /// 视野里抹掉；归属不明也不能伪装成"现在没有账号在用"。
-    private func codexUnrepresentedAccountNotice(
-        omittedAccounts: [String]? = nil,
-        includeActiveAccounts: Bool = true
-    ) -> String? {
+    private var codexActivityNotice: String? {
         guard let usage = codexAccountUsage else { return nil }
         let chinese = appLanguage == .simplifiedChinese
         switch usage.state {
@@ -698,15 +657,7 @@ final class UsageViewModel {
                 ? "\n\n\(count) 个请求在途，无法确定使用账号"
                 : "\n\n\(count) request\(count == 1 ? "" : "s") in flight; account attribution is unavailable"
         case .active:
-            guard includeActiveAccounts else { return nil }
-            let accounts = omittedAccounts ?? usage.activeAccounts
-            guard !accounts.isEmpty else { return nil }
-            let names = accounts.map {
-                Self.codexAccountDisplayName($0, fallback: nil)
-            }.joined(separator: ", ")
-            return chinese
-                ? "\n\n其他正在使用的账号：\(names)"
-                : "\n\nOther accounts in use: \(names)"
+            return nil
         }
     }
 
@@ -720,30 +671,7 @@ final class UsageViewModel {
         return MenuAccountPrivacy.display(shown, masked: masksAccounts)
     }
 
-    /// 账号环的额度上限。
-    ///
-    /// 每个环 20pt（19pt 环宽 + 1pt 间距）。四个账号同时在用就是 80pt，
-    /// 加上另外三个模型族环会挤占菜单栏。常态是两个账号同时在用
-    /// （实测），三个是留出的余量。
-    static let maximumCodexAccountRings = 3
-
-    /// 某个账号自己的额度行（最紧的那个窗口）。
-    ///
-    /// 池行和 Current 行**不算**账号的行：池是合成值，Current 是
-    /// Magpie 标记的当前账号 —— 用户问"这个账号还剩多少"时，答案必须是
-    /// 这个账号自己的那一行。
-    private func codexPrimaryModel(
-        forAccount account: String,
-        in models: [ModelUsageData]
-    ) -> ModelUsageData? {
-        let accountModels = models.filter {
-            $0.provider == .codex
-                && !$0.isCodexPoolQuota
-                && !$0.isCodexCurrentAccountQuota
-                && Self.codexAccountKey($0) == account
-        }
-        guard !accountModels.isEmpty else { return nil }
-        // 与其它 provider 同一套挑法：先看 5h，没有 5h 就看周窗口。
+    private func codexPrimaryModel(in accountModels: [ModelUsageData]) -> ModelUsageData? {
         if let fiveHour = accountModels.first(where: {
             $0.modelName.localizedCaseInsensitiveContains("5h")
         }) {
@@ -787,16 +715,27 @@ final class UsageViewModel {
         return normalized.contains("@") ? normalized : nil
     }
 
-    /// 左键菜单里的这个 Codex 账号此刻是否在服务。
-    ///
-    /// 菜单按显示名分组，所以入口仍收显示名；真正的比较在这里统一换成
-    /// 网关身份，别名与邮箱不会走出两套结果。
-    func isCodexAccountInUse(_ accountName: String?) -> Bool {
-        guard let accountName,
-              let usage = codexAccountUsage,
-              usage.isAvailable,
-              let key = codexAccountKey(forAccountName: accountName) else { return false }
-        return usage.busyCounts[key] ?? 0 > 0
+    /// 账号别名和邮箱共用一份折叠偏好。没有额度行时也可收起本机用量卡。
+    func codexMenuAccountKey(_ name: String?) -> String {
+        guard let name else { return "" }
+        return codexAccountKey(forAccountName: name)
+            ?? name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func isCodexAccountCollapsed(_ key: String, isCurrent: Bool) -> Bool {
+        leftClickMenuDisplayPreferences.codexAccountCollapsed[key] ?? !isCurrent
+    }
+
+    func toggleCodexAccountCollapsed(_ key: String, isCurrent: Bool) {
+        let collapsed = isCodexAccountCollapsed(key, isCurrent: isCurrent)
+        leftClickMenuDisplayPreferences.codexAccountCollapsed[key] = !collapsed
+    }
+
+    func codexMenuActivity(for key: String) -> MenuActivityCount? {
+        guard !key.isEmpty, let usage = codexAccountUsage, usage.isAvailable,
+              let requests = usage.busyCounts[key], requests > 0 else { return nil }
+        if let tasks = usage.taskCounts[key] { return .tasks(tasks) }
+        return .requests(requests)
     }
 
     private func makeMenuBarStateSnapshot(
@@ -885,6 +824,7 @@ final class UsageViewModel {
         let remaining = primary.currentIntervalPercentageRemaining
         let ringPercent = weeklySource?.currentIntervalPercentageRemaining
             ?? menuBarRingPercent(for: primary, models: models)
+            ?? (accountName != nil ? remaining : nil)
         let warningLimit = warningThresholdEnabled ? warningThreshold : 20
 
         // 趋势曲线和节奏扇形抢同一个内圈（QuotaSymbolRenderer 里趋势一旦成立就
@@ -901,6 +841,7 @@ final class UsageViewModel {
         var tooltip = menuBarReadyTooltip(
             primary: primary,
             weeklyRemainingPercent: ringQuotaWindow(for: primary.provider) == .weekly
+                && (accountName == nil || weeklyModel(for: primary.provider, in: accountModels) != nil)
                 && (primary.provider == .codex || primary.provider == .kimi || primary.provider == .glm)
                     ? ringPercent
                     : nil,
@@ -1309,13 +1250,12 @@ final class UsageViewModel {
 
     /// 常驻 ring 优先于跟随应用过滤；暂停的供应商始终隐藏。
     /// 配额刷新、设置页与手机看板不受此影响。
-    /// 左键菜单不再移除供应商，而是自动收起（见 collapsedProviders）。
     func isProviderDisplayedInMenus(_ provider: UsageProvider) -> Bool {
         isProviderEnabled(provider)
             && (hasAlwaysVisibleRings || !followRunningApps || appPresenceMonitor.isRunning(provider))
     }
 
-    /// 左键菜单中供应商区的收起状态（持久化，手动与自动共用）。
+    /// 左键菜单中供应商区的收起状态（仅手动切换）。
     func isProviderCollapsed(_ provider: UsageProvider) -> Bool {
         leftClickMenuDisplayPreferences.isProviderCollapsed(provider)
     }
@@ -1326,48 +1266,8 @@ final class UsageViewModel {
             provider: provider)
     }
 
-    /// App 启动时调用：开启跟随的状态下把收起状态对齐到当前运行的应用。
-    func syncCollapsedProvidersWithRunningApps() {
-        guard followRunningApps else { return }
-        lastPresenceRunning = appPresenceMonitor.runningProviders
-        applyRunningAppsToCollapsedProviders(changedProviders: nil)
-    }
-
-    /// 应用启动 / 退出后由 StatusBarController 触发。
-    /// 增量更新：只对运行状态发生变化的供应商自动收起/展开，
-    /// 用户对其他供应商的手动调整保持不变。
     func handleAppPresenceChanged() {
-        if followRunningApps {
-            let running = appPresenceMonitor.runningProviders
-            let changed = lastPresenceRunning.map {
-                $0.symmetricDifference(running)
-            } ?? []
-            lastPresenceRunning = running
-            applyRunningAppsToCollapsedProviders(changedProviders: changed)
-        }
         updateStatusBarText()
-    }
-
-    @ObservationIgnored private var lastPresenceRunning: Set<UsageProvider>?
-
-    /// 运行中的应用展开、未运行的收起；`changedProviders` 为 nil 时全量对齐。
-    private func applyRunningAppsToCollapsedProviders(
-        changedProviders: Set<UsageProvider>?
-    ) {
-        let targets = changedProviders ?? Set(UsageProvider.allCases)
-        guard !targets.isEmpty else { return }
-        var prefs = leftClickMenuDisplayPreferences
-        var mutated = false
-        for provider in targets {
-            let collapsed = !appPresenceMonitor.isRunning(provider)
-            if prefs.isProviderCollapsed(provider) != collapsed {
-                prefs.setProviderCollapsed(collapsed, provider: provider)
-                mutated = true
-            }
-        }
-        if mutated {
-            leftClickMenuDisplayPreferences = prefs
-        }
     }
 
     /// Providers whose local task lifecycle can participate in sleep
@@ -1542,7 +1442,7 @@ final class UsageViewModel {
         // 几秒前刚拉回来的数字被一行可能更旧的 Cloud 行顶掉，图标也跟着从
         // 「关注」变成「云端」—— 被顶掉的恰恰是用户自己勾出来要看的那一路。
         // 所以关注行一律带上，合并交给下面按新鲜度裁决。
-        let watchModels = CodexWatchStore.shared.watchedModels
+        let watchModels = watchStore.watchedModels
 
         return UsageProvider.allCases
             .filter(isProviderEnabled)
@@ -1610,6 +1510,8 @@ final class UsageViewModel {
 
     private var timer: Timer?
     @ObservationIgnored private var magpieRingTask: Task<Void, Never>?
+    @ObservationIgnored private var magpieRingObservation = UUID()
+    @ObservationIgnored private lazy var magpieRingService = MagpieCodexQuotaService()
     private var cycleEndTimer: Timer?
     private var cycleEndFireDate: Date?
     private var refreshRequestedWhileLoading = false
@@ -1623,10 +1525,16 @@ final class UsageViewModel {
         providerPresence: ((UsageProvider) -> Bool)? = nil,
         appPresenceMonitor: ProviderAppPresenceMonitor? = nil,
         cycleEndNotifier: QuotaCycleEndNotifying? = nil,
+        utilizationStore: ModelUtilizationHistoryStore = .shared,
+        quotaSampleStore: ModelQuotaSampleStore = .shared,
+        watchStore: CodexWatchStore? = nil,
         fetchProviderUsage: @escaping @Sendable (UsageProvider) async throws -> UsageData = {
             try await UsageService.shared.fetchUsage(provider: $0)
         }
     ) {
+        self.utilizationStore = utilizationStore
+        self.quotaSampleStore = quotaSampleStore
+        self.watchStore = watchStore ?? .shared
         self.providerPresenceOverride = providerPresence
         self.fetchProviderUsage = fetchProviderUsage
         self.appPresenceMonitor = appPresenceMonitor ?? ProviderAppPresenceMonitor()
@@ -1959,16 +1867,9 @@ final class UsageViewModel {
         restartTimer()
 
         magpieRingTask?.cancel()
-        magpieRingTask = Task { @MainActor [weak self] in
-            let service = MagpieCodexQuotaService()
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(5))
-                } catch { return }
-                guard let self else { return }
-                await refreshMagpieRing { try await service.fetchCachedUsage() }
-            }
-        }
+        magpieRingTask = nil
+        magpieRingObservation = UUID()
+        observeMagpieRing(magpieRingObservation)
 
         if autoRefreshOnLaunch || usageData == nil {
             Task { @MainActor in
@@ -1976,6 +1877,28 @@ final class UsageViewModel {
                 // Keychain-backed provider discovery can request UI.
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 await refresh(showIconSelfTest: true)
+            }
+        }
+    }
+
+    private func observeMagpieRing(_ id: UUID) {
+        guard magpieRingObservation == id else { return }
+        let visible = withObservationTracking {
+            shouldReadMagpieRing
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.observeMagpieRing(id) }
+        }
+        guard visible else {
+            magpieRingTask?.cancel()
+            magpieRingTask = nil
+            return
+        }
+        guard magpieRingTask == nil else { return }
+        magpieRingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard let self else { return }
+                await refreshMagpieRing { try await self.magpieRingService.fetchCachedUsage() }
             }
         }
     }
@@ -2016,7 +1939,8 @@ final class UsageViewModel {
                 && lhs.progressBarRightText == rhs.progressBarRightText
         }
         cachedMagpieRing = (previous.timestamp, cached)
-        if changed { updateStatusBarText() }
+        // A new observation can restore confidence even when quota is unchanged.
+        if changed || codexAccountUsage?.ringForecast != nil { updateStatusBarText() }
     }
 
     private var shouldReadMagpieRing: Bool {
@@ -2027,6 +1951,7 @@ final class UsageViewModel {
     }
 
     func stopAutoRefresh() {
+        magpieRingObservation = UUID()
         magpieRingTask?.cancel()
         magpieRingTask = nil
         cachedMagpieRing = nil
@@ -2560,7 +2485,7 @@ final class UsageViewModel {
     /// 数据来自关注通道自己的快照缓存，不碰团队云同步 —— 关注一个账号
     /// 不需要团队，也不该和团队数据的失效规则（陈旧就整条隐藏）混在一起。
     func watchStatus(for accountName: String) -> CodexWatchStore.Status {
-        CodexWatchStore.shared.status(for: accountName)
+        watchStore.status(for: accountName)
     }
 
     /// 走一遍关注通道：发布本机勾选的账号，再拉取本机关注的每一个地址。
@@ -2570,7 +2495,7 @@ final class UsageViewModel {
         // `refresh()` 末尾也会调到这里，所以必须有这道闸：否则「没有本机
         // Codex 数据 → 先去抓一次」会自己撞自己。
         guard !isRunningCodexWatchRefresh else { return }
-        let store = CodexWatchStore.shared
+        let store = watchStore
         guard store.isSharing || !store.watchedAccountNames.isEmpty else { return }
         isRunningCodexWatchRefresh = true
         defer { isRunningCodexWatchRefresh = false }
@@ -2599,7 +2524,7 @@ final class UsageViewModel {
     /// 继续显示（行不能凭空消失），但它不是一次新读数 —— 拿它去采样等于把同一个
     /// 旧数字反复记进曲线，画出来比真实情况平得多。宁可这段曲线不增长。
     private func recordWatchSamples(at timestamp: Date) {
-        let models = CodexWatchStore.shared.freshlyFetchedModels
+        let models = watchStore.freshlyFetchedModels
         guard !models.isEmpty else { return }
         let data = UsageData(
             provider: .codex,
